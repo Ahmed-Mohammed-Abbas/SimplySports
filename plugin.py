@@ -31,7 +31,7 @@ from Screens.MessageBox import MessageBox
 from Screens.ChoiceBox import ChoiceBox
 from Components.Label import Label
 from Components.ActionMap import ActionMap
-from Components.MenuList import MenuList
+from Components.MenuList import MenuList as _SSBaseMenuList  # v7.5 GLES: shim below
 from Tools.Directories import resolveFilename, SCOPE_PLUGINS
 PLAYERS_IMG_DIR = resolveFilename(SCOPE_PLUGINS, "Extensions/SimplySports/WorldCup_players_Images/")
 from Components.Pixmap import Pixmap
@@ -51,6 +51,557 @@ except ImportError:
 from twisted.web.client import Agent, readBody, getPage, downloadPage, HTTPConnectionPool
 from functools import partial
 from enigma import eTimer, eListboxPythonMultiContent, gFont, RT_HALIGN_LEFT, RT_HALIGN_RIGHT, RT_HALIGN_CENTER, RT_VALIGN_CENTER, RT_VALIGN_TOP, RT_WRAP, getDesktop, eConsoleAppContainer, gRGB, addFont, eEPGCache, eServiceReference, eServiceCenter, ePoint, eSize
+
+
+# ==============================================================================
+# v7.5 OPENATV 8.1 GLES - lines, boxes, borders and bars stay visible
+# OpenATV 8.1 (GLES renderer) skips the background of a TYPE_TEXT cell in a
+# transparent list (skipHardwareTransparentTextBackColor in elistboxcontent.cpp).
+# SimplySports draws all its shapes as empty TYPE_TEXT cells with a background,
+# so under GLES they vanished. When GLES is active, such cells are drawn as
+# TYPE_RECT (same place, same colours); the text/border, if any, is drawn on top.
+# Framebuffer mode and images without TYPE_RECT get the rows unchanged.
+# ==============================================================================
+try:
+    from enigma import getGraphicsInfo as _ss_getGraphicsInfo
+except ImportError:
+    _ss_getGraphicsInfo = None
+
+_SS_TYPE_TEXT = eListboxPythonMultiContent.TYPE_TEXT
+_SS_TYPE_RECT = getattr(eListboxPythonMultiContent, "TYPE_RECT", None)
+_SS_GLES = [None]          # None = not known yet, then True / False
+
+
+def ss_gles_active():
+    """True when the OSD is drawn by the GLES renderer and TYPE_RECT exists."""
+    state = _SS_GLES[0]
+    if state is not None:
+        return state
+    if _SS_TYPE_RECT is None or _ss_getGraphicsInfo is None:
+        _SS_GLES[0] = False
+        return False
+    try:
+        info = _ss_getGraphicsInfo() or {}
+    except Exception:
+        _SS_GLES[0] = False
+        return False
+    if not info:
+        return False       # display not up yet - ask again next time
+    state = bool(int(info.get("hardware_accelerated", 0) or 0))
+    _SS_GLES[0] = state
+    print("[SimplySports] OSD renderer: {} - GLES shape fix {}".format(
+        info.get("backend", "?"), "ON" if state else "off"))
+    return state
+
+
+def ss_gles_row(row):
+    """One list row: TYPE_TEXT cells with a background -> TYPE_RECT (+ TYPE_TEXT
+    for the text/border, without background). row[0] is the row's data and is
+    never touched. Returns the row itself when nothing needs changing."""
+    if not row or not isinstance(row, (list, tuple)):
+        return row
+    out = None
+    for i in range(1, len(row)):
+        e = row[i]
+        n = len(e) if type(e) is tuple else 0
+        if (n > 10 and e[0] == _SS_TYPE_TEXT
+                and (e[10] is not None or (n > 11 and e[11] is not None))
+                and not (n > 14 and e[14])):          # rounded cells paint already
+            if out is None:
+                out = list(row[:i])
+            out.append((_SS_TYPE_RECT, e[1], e[2], e[3], e[4],
+                        e[10], e[11] if n > 11 else None))
+            has_border = n > 13 and e[12] and e[13] is not None
+            if e[7] or has_border:
+                t = list(e)
+                t[10] = None
+                if n > 11:
+                    t[11] = None
+                out.append(tuple(t))
+        elif out is not None:
+            out.append(e)
+    if out is None:
+        return row
+    return out if isinstance(row, list) else tuple(out)
+
+
+def ss_gles_rows(rows):
+    if not rows or not ss_gles_active():
+        return rows
+    try:
+        return [ss_gles_row(r) for r in rows]
+    except Exception as e:
+        print("[SimplySports] GLES shape fix skipped: {}".format(e))
+        return rows
+
+
+class MenuList(_SSBaseMenuList):
+    """The image's MenuList; under GLES, multi-content rows are drawn with
+    TYPE_RECT shapes. self.list keeps the rows exactly as the screen built them."""
+
+    def _ss_multi(self):
+        return isinstance(self.l, eListboxPythonMultiContent)
+
+    def setList(self, menuList):
+        self.list = menuList
+        self.l.setList(ss_gles_rows(menuList) if self._ss_multi() else menuList)
+
+    def updateEntry(self, index, data):
+        if self.list and index < len(self.list):
+            self.list[index] = data
+            if self._ss_multi() and ss_gles_active():
+                data = ss_gles_row(data)
+            self.l.updateEntry(index, data)
+
+
+# ==============================================================================
+# v7.5 SKIN - OpenATV 8.1 WQHD and the vNext broadcasting screen
+# Screens are designed at 1920x1080 and scaled by scale_skin_xml(); whatever is
+# placed from code (move(), setFont(), pixmaps loaded later, list rows) must use
+# sx()/sy()/sf() too, or it stays at its 1080p size on a WQHD desktop.
+# ==============================================================================
+import weakref
+import types as _ss_types
+
+
+def ss_pixmap(widget, path):
+    """Load a PNG into a Pixmap widget, scaled to the widget's (scaled) size.
+    OpenATV scales a file while loading only if the widget's scale flag is
+    already set, so it is set first. Returns False if nothing was loaded."""
+    try:
+        inst = widget.instance
+        if inst is None or not path or not os.path.exists(path):
+            return False
+        inst.setScale(1)
+        inst.setPixmapFromFile(path)
+        return True
+    except Exception:
+        return False
+
+
+class SSFitLabel(Label):
+    """A Label kept on ONE line: long text first shrinks from `size` towards
+    `min_size` (design px, scaled with sf()), then is cut with an ellipsis.
+    Fits on every setText() and again once the skin has sized the label."""
+
+    def __init__(self, text=u"", size=22, min_size=None, face="Regular"):
+        self.fit_size = size
+        self.fit_min = min_size or max(10, (size * 2) // 3)
+        self.fit_face = face
+        Label.__init__(self, text)
+
+    def setText(self, text):
+        Label.setText(self, text)
+        self.fit()
+
+    def applySkin(self, desktop, parent):
+        ret = Label.applySkin(self, desktop, parent)
+        self.fit()
+        return ret
+
+    def fit(self):
+        inst = self.instance
+        text = self.getText() or u""
+        if inst is None or not text:
+            return
+        try:
+            try:
+                inst.setNoWrap(1)
+            except Exception:
+                pass
+            width = inst.size().width()
+            if width <= 0:
+                return
+            s = self.fit_size
+            inst.setFont(gFont(self.fit_face, sf(s)))
+            inst.setText(text)
+            while s > self.fit_min and inst.calculateSize().width() > width:
+                s -= 1
+                inst.setFont(gFont(self.fit_face, sf(s)))
+            if inst.calculateSize().width() > width:
+                cut = text
+                while len(cut) > 1:
+                    cut = cut[:-1].rstrip()
+                    inst.setText(cut + u"\u2026")
+                    if inst.calculateSize().width() <= width:
+                        break
+        except Exception:
+            pass
+
+
+SS_NAV_KEY_X = {"red": 45, "green": 415, "yellow": 785, "blue": 1155, "epg": 1525}   # design px, lines 350 wide
+
+
+def ss_center_nav_key(screen, key):
+    """v7.5: centre a vNext home-screen nav key on its 350 px coloured line. The
+    label spans the line (halign centre); with an icon, icon + gap + text are
+    centred together: the icon moves left of the text and the label shifts right."""
+    try:
+        if not getattr(screen, "_ss_nav_centred", False) or key not in SS_NAV_KEY_X:
+            return
+        lbl = screen["key_" + key]
+        inst = lbl.instance
+        if inst is None:
+            return
+        line_x, line_w, y = sx(SS_NAV_KEY_X[key]), sx(350), sy(990)
+        if not (getattr(screen, "_ss_nav_icons", {}).get(key) and lbl.getText()):
+            inst.move(ePoint(line_x, y))
+            return
+        icon_w, gap = sx(52), sx(12)
+        tw = min(inst.calculateSize().width(), line_w - icon_w - gap)
+        gx = line_x + (line_w - (icon_w + gap + tw)) // 2
+        icon = screen["navicon_" + key]
+        if icon.instance is not None:
+            icon.instance.move(ePoint(gx, sy(996)))
+        inst.move(ePoint(gx + icon_w + gap + tw // 2 - line_w // 2, y))
+    except Exception:
+        pass
+
+
+class SSNavLabel(Label):
+    """Nav key label of the vNext home screen (v7.5): every text change re-centres
+    the key on its coloured line (see ss_center_nav_key)."""
+
+    def __init__(self, text, screen, key):
+        self._ss_screen = weakref.ref(screen)
+        self._ss_key = key
+        Label.__init__(self, text)
+
+    def setText(self, text):
+        Label.setText(self, text)
+        scr = self._ss_screen()
+        if scr is not None:
+            ss_center_nav_key(scr, self._ss_key)
+
+
+class SSKeyLabel(Label):
+    """Key label of the vNext broadcasting screen: its icon and underline widgets
+    (key_<colour>_icon / key_<colour>_line) are shown only while the label has
+    text, so every existing setText() keeps them in step."""
+
+    def __init__(self, text, screen, key):
+        self._ss_screen = weakref.ref(screen)
+        self._ss_key = key
+        self.has_icon = True
+        Label.__init__(self, text)
+
+    def setText(self, text):
+        Label.setText(self, text)
+        self.sync()
+
+    def sync(self):
+        scr = self._ss_screen()
+        if scr is None:
+            return
+        on = bool(self.getText())
+        for suffix, show in (("_icon", on and self.has_icon), ("_line", on)):
+            name = "key_%s%s" % (self._ss_key, suffix)
+            try:
+                if name in scr:
+                    if show:
+                        scr[name].show()
+                    else:
+                        scr[name].hide()
+            except Exception:
+                pass
+
+
+try:
+    from enigma import BT_SCALE as _BT_S, BT_KEEP_ASPECT_RATIO as _BT_K, BT_HALIGN_CENTER as _BT_H, BT_VALIGN_CENTER as _BT_V
+    BC_PICON_FLAGS = _BT_S | _BT_K | _BT_H | _BT_V
+except ImportError:
+    BC_PICON_FLAGS = 4 | 8 | 16 | 64      # scale, keep aspect ratio, centred
+BC_KEY_ICONS = (("red", "bc_broadcasters.png"), ("green", "bc_epg_search.png"),
+                ("yellow", "bc_sat_feeds.png"), ("blue", "bc_bouquets.png"))
+BC_KEY_ACCENTS = (("red", "#FF5C5C"), ("green", "#00C853"), ("yellow", "#F2B530"), ("blue", "#00AFFF"))
+# v7.5: broadcasting screen size in design px (1400 x 1000; World Cup theme 1300 x 980)
+BC_ROW_H = 80           # card row height
+BC_LIST_W = 1352        # vNext list width
+BC_UCL_LIST_W = 1240    # World Cup theme list width
+
+
+def bc_vnext_skin(title_name="title", hint_name="hint"):
+    """The broadcasting screen in the vNext look of the home screen: the same
+    background preset or club-kit header, cyan header line, card rows and the
+    nav style keys (icon + coloured label + coloured underline).
+    1400 x 1000 design px, 9 rows of BC_ROW_H (it was 1000 x 880)."""
+    try:
+        pal = get_club_palette(getattr(global_sports_monitor, "main_bg_color", "default"))
+    except Exception:
+        pal = get_club_palette("default")
+    deep = "#00" + pal["deep_hex"]
+    head = foot = "#00" + pal["navy_hex"]
+    title = "#" + pal["header_title_hex"]
+    sub, muted = "#B0B8C1", "#6E7885"
+    kh = pal.get("header") if pal.get("is_club") else None
+    kf = pal.get("footer") if pal.get("is_club") else None
+    if kh:
+        head = "#00%06X" % kh["bg"]
+        title, sub, muted = "#%06X" % kh["title"], "#%06X" % kh["sub"], "#%06X" % kh["muted"]
+    if kf:
+        foot = "#00%06X" % kf["bg"]
+    line = "#" + pal["header_line"]
+    border = "#00%06X" % pal["border_int"]
+    keys = u""
+    for i, (k, accent) in enumerate(BC_KEY_ACCENTS):
+        x = 24 + i * 338
+        keys += (u'<widget name="key_{k}_icon" position="{ix},876" size="48,48" alphatest="blend" zPosition="3" />'
+                 u'<widget name="key_{k}" position="{tx},870" size="258,60" font="SimplySportFont;22" '
+                 u'foregroundColor="{a}" backgroundColor="{f}" transparent="1" halign="left" valign="center" '
+                 u'noWrap="1" zPosition="3" />'
+                 u'<widget name="key_{k}_line" position="{x},934" size="322,3" backgroundColor="{a}" zPosition="3" />'
+                 ).format(k=k, ix=x + 6, tx=x + 62, x=x, a=accent, f=foot)
+    return scale_skin_xml((
+        u'<screen position="center,center" size="1400,1000" title="Match Broadcasts" flags="wfNoBorder" backgroundColor="{deep}">'
+        u'<eLabel position="0,0" size="1400,1000" backgroundColor="{border}" zPosition="-2" />'
+        u'<eLabel position="2,2" size="1396,996" backgroundColor="{deep}" zPosition="-1" />'
+        u'<eLabel position="2,2" size="1396,110" backgroundColor="{head}" zPosition="0" />'
+        u'<eLabel position="2,112" size="1396,2" backgroundColor="{line}" zPosition="1" />'
+        u'<widget name="bc_icon" position="28,25" size="64,64" alphatest="blend" zPosition="2" />'
+        u'<widget name="{tn}" position="110,16" size="1266,46" font="SimplySportFont;32" foregroundColor="{title}" '
+        u'backgroundColor="{head}" transparent="1" halign="left" valign="center" noWrap="1" zPosition="2" />'
+        u'<widget name="{hn}" position="110,66" size="1266,34" font="SimplySportFont;21" foregroundColor="{sub}" '
+        u'backgroundColor="{head}" transparent="1" halign="left" valign="center" noWrap="1" zPosition="2" />'
+        u'<widget name="list" position="24,128" size="1352,720" scrollbarMode="showOnDemand" transparent="1" zPosition="1" />'
+        u'<eLabel position="2,860" size="1396,138" backgroundColor="{foot}" zPosition="0" />'
+        u'<eLabel position="2,860" size="1396,2" backgroundColor="{line}" zPosition="1" />'
+        u'{keys}'
+        u'<widget name="key_help" position="24,946" size="1352,44" font="SimplySportFont;18" foregroundColor="{muted}" '
+        u'backgroundColor="{foot}" transparent="1" halign="center" valign="center" zPosition="2" />'
+        u'</screen>'
+    ).format(deep=deep, border=border, head=head, line=line, title=title, sub=sub, foot=foot,
+             keys=keys, muted=muted, tn=title_name, hn=hint_name))
+
+
+def bc_ucl_menu_skin(title_name="title", hint_name="hint"):
+    """World Cup theme version of the broadcast menu (1300 x 980), any widget names."""
+    return scale_skin_xml((
+        u'<screen position="center,center" size="1300,980" title="SimplySports" backgroundColor="#00000000" flags="wfNoBorder">'
+        u'<eLabel position="0,0" size="1300,980" backgroundColor="#0d1b2e" zPosition="-1" />'
+        u'<eLabel position="0,0" size="1300,4" backgroundColor="#c9a020" zPosition="1" />'
+        u'<eLabel position="0,976" size="1300,4" backgroundColor="#c9a020" zPosition="1" />'
+        u'<eLabel position="0,0" size="4,980" backgroundColor="#c9a020" zPosition="1" />'
+        u'<eLabel position="1296,0" size="4,980" backgroundColor="#c9a020" zPosition="1" />'
+        u'<widget name="{tn}" position="30,20" size="1240,50" font="SimplySportFont;38" foregroundColor="#c9a020" backgroundColor="#0d1b2e" transparent="1" halign="center" valign="center" noWrap="1" />'
+        u'<eLabel position="30,75" size="1240,2" backgroundColor="#1a3a6b" />'
+        u'<widget name="list" position="30,90" size="1240,720" scrollbarMode="showOnDemand" transparent="1" />'
+        u'<eLabel position="30,822" size="1240,2" backgroundColor="#1a3a6b" />'
+        u'<widget name="key_red" position="30,836" size="290,56" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#F44336" transparent="0" zPosition="1" halign="center" valign="center" />'
+        u'<widget name="key_green" position="347,836" size="290,56" font="SimplySportFont;28" foregroundColor="#000000" backgroundColor="#00FF85" transparent="0" zPosition="1" halign="center" valign="center" />'
+        u'<widget name="key_yellow" position="663,836" size="290,56" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#FFA000" transparent="0" zPosition="1" halign="center" valign="center" />'
+        u'<widget name="key_blue" position="980,836" size="290,56" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#0055CC" transparent="0" zPosition="1" halign="center" valign="center" />'
+        u'<widget name="{hn}" position="30,898" size="1240,34" font="SimplySportFont;24" foregroundColor="#c9a020" backgroundColor="#0d1b2e" transparent="1" halign="center" valign="center" noWrap="1" />'
+        u'<widget name="key_help" position="30,934" size="1240,34" font="SimplySportFont;18" foregroundColor="#8C97A6" backgroundColor="#0d1b2e" transparent="1" halign="center" valign="center" />'
+        u'</screen>'
+    ).format(tn=title_name, hn=hint_name))
+
+
+def ss_card_menu_skin(title_name="title", hint_name="hint"):
+    """v7.5: the broadcast menu's screen for another list (favourite menus)."""
+    if getattr(global_sports_monitor, "theme_mode", "default") == "ucl":
+        return bc_ucl_menu_skin(title_name, hint_name)
+    return bc_vnext_skin(title_name, hint_name)
+
+
+SS_HELP_WORDS = {
+    "Remove": u"\u062d\u0630\u0641", "Add": u"\u0625\u0636\u0627\u0641\u0629",
+    "Close": u"\u0625\u063a\u0644\u0627\u0642", "Select": u"\u0627\u062e\u062a\u064a\u0627\u0631",
+    "Back": u"\u0631\u062c\u0648\u0639", "On/Off": u"\u062a\u0634\u063a\u064a\u0644/\u0625\u064a\u0642\u0627\u0641",
+    "Save": u"\u062d\u0641\u0638", "Key 8": u"\u0632\u0631 8", "Page": u"\u0635\u0641\u062d\u0629",
+}
+
+
+def ss_card_menu_help(*pairs):
+    """Help line under the keys, e.g. ss_card_menu_help(("OK", "Remove"), ("EXIT", "Close"))."""
+    ar = PLUGIN_LANGUAGE == "ar"
+    return u"   \u2022   ".join(u"%s: %s" % (k, SS_HELP_WORDS.get(w, w) if ar else w) for k, w in pairs)
+
+
+def ss_card_menu_init(screen, title_name, hint_name, help_text):
+    """v7.5: give a list screen the broadcast menu's look: row fonts and height,
+    header icon, keys as SSKeyLabel (+ icon/underline widgets) and the help line.
+    Call after the screen created its list, header, info and key labels."""
+    screen._ss_ucl = getattr(global_sports_monitor, "theme_mode", "default") == "ucl"
+    screen._ss_menu_names = (title_name, hint_name)
+    try:
+        lst = screen["list"].l
+        lst.setFont(0, gFont("SimplySportFont", sf(30)))
+        lst.setFont(1, gFont("SimplySportFont", sf(24)))
+        lst.setItemHeight(sy(BC_ROW_H))
+    except Exception:
+        pass
+    screen["bc_icon"] = Pixmap()
+    screen["key_help"] = Label(help_text)
+    for k in ("red", "green", "yellow", "blue"):
+        screen["key_%s_icon" % k] = Pixmap()
+        screen["key_%s_line" % k] = Label(u"")
+        old = screen.get("key_" + k)
+        try:
+            text = old.getText() if old is not None else u""
+        except Exception:
+            text = u""
+        screen["key_" + k] = SSKeyLabel(text, screen, k)
+    # OpenATV 8.1 exec()s onLayoutFinish entries that are not bound methods, so a
+    # lambda here crashed the box (TypeError: exec() arg 1 must be a string ...)
+    screen.onLayoutFinish.insert(0, _ss_types.MethodType(ss_card_menu_layout, screen))
+
+
+def ss_card_menu_layout(screen):
+    """Header and keys once the skin is applied: no icon files for these menus, so
+    the title starts at the left edge and each key is its label over its underline."""
+    try:
+        if getattr(screen, "_ss_ucl", False):
+            for k in ("red", "green", "yellow", "blue"):
+                if not screen["key_" + k].getText():
+                    screen["key_" + k].hide()      # no empty coloured boxes
+            return
+        screen["bc_icon"].hide()
+        tn, hn = screen._ss_menu_names
+        for name, y in ((tn, 16), (hn, 66)):
+            inst = screen[name].instance
+            if inst is not None:
+                inst.move(ePoint(sx(28), sy(y)))
+                inst.resize(eSize(sx(1348), inst.size().height()))
+                if hasattr(screen[name], "fit"):
+                    screen[name].fit()
+        for i, k in enumerate(("red", "green", "yellow", "blue")):
+            lbl = screen["key_" + k]
+            lbl.has_icon = False
+            inst = lbl.instance
+            if inst is not None:
+                inst.move(ePoint(sx(24 + i * 338), sy(870)))
+                inst.resize(eSize(sx(322), inst.size().height()))
+            lbl.sync()
+    except Exception:
+        pass
+
+
+def ss_league_logo_files():
+    """League logos cached by the league list (name -> file)."""
+    out = {}
+    try:
+        for i, (n, _u) in enumerate(DATA_SOURCES):
+            p = "/tmp/simplysports/league_logos/league_%d.png" % i
+            if os.path.exists(p) and os.path.getsize(p) > 0:
+                out[n] = p
+    except Exception:
+        pass
+    return out
+
+
+def ss_card_logo(path):
+    """A logo for a card row's picture column (kept aspect ratio)."""
+    if not path:
+        return None
+    try:
+        return get_scaled_pixmap(path, sx(112), sy(BC_ROW_H) - sy(20))
+    except Exception:
+        return None
+
+
+def bc_key_help(numbers=True):
+    """Remote-key help line under the broadcasting screen's keys."""
+    if PLUGIN_LANGUAGE == "ar":
+        parts = [u"OK: \u062a\u062d\u0648\u064a\u0644"]
+        if numbers:
+            parts.append(u"1-9: \u062a\u062d\u0648\u064a\u0644 \u0633\u0631\u064a\u0639")
+        parts += [u"\u25c4 \u25ba: \u0635\u0641\u062d\u0629", u"EXIT: \u0625\u063a\u0644\u0627\u0642"]
+    else:
+        parts = [u"OK: Zap"]
+        if numbers:
+            parts.append(u"1-9: Quick zap")
+        parts += [u"\u25c4 \u25ba: Page", u"EXIT: Close"]
+    return u"   \u2022   ".join(parts)
+
+
+def bc_card_row(raw, line1, line2, strip, picon=None, num=None, ucl=False, compact=False, no_picon_col=False):
+    """One broadcasting-list row as a card in the screen's theme, in scaled
+    coordinates (BC_ROW_H design px high). strip = the row's category colour; num = the
+    number key (1-9) that zaps to the row (any short text: a tick box); compact = no
+    number/picon columns; no_picon_col = no picture column; picon may be a text
+    (e.g. a star) shown in the picture column. Without line2, line1 is centred
+    vertically in the card."""
+    T = eListboxPythonMultiContent.TYPE_TEXT
+    if ucl:
+        W = BC_UCL_LIST_W
+        card, card_sel, edge, edge_sel = 0x10223A, 0x1A3A6B, 0x1A3A6B, 0xC9A020
+        txt, txt_sel, sub, sub_sel = 0xFFFFFF, 0xFFFFFF, 0xAAB4C3, 0xC9A020
+        chip, chip_ink = 0x071020, 0xC9A020
+    else:
+        W = BC_LIST_W
+        pal = get_club_palette()
+        card, card_sel = pal["card_int"], pal["card_sel_int"]
+        edge, edge_sel = pal["border_int"], pal["border_sel_int"]
+        ink, ink_sel = pal["ink"], pal["ink_sel"]
+        txt, sub = ink.get("text", VN_TEXT_PRI), ink.get("dim", VN_TEXT_SEC)
+        txt_sel, sub_sel = ink_sel.get("text", VN_ACCENT_CYAN), ink_sel.get("dim", VN_ACCENT_CYAN)
+        chip, chip_ink = pal["navy_int"], pal["accent1_int"]
+    w, h = sx(W), sy(BC_ROW_H)
+    gy = sy(4)
+    ch = h - 2 * gy
+    bw = max(1, sy(2))
+    res = [raw]
+    draw_card(res, 0, gy, w, ch, 0, card, card_sel, edge, edge_sel, border_w=bw)
+    if strip is not None:
+        res.append((T, bw, gy + bw, sx(6), ch - 2 * bw, 0, RT_HALIGN_CENTER, u"", strip, strip, strip, strip))
+    if compact:
+        tx = sx(26)
+    else:
+        if num:
+            cs = sy(36)
+            res.append((T, sx(20), gy + (ch - cs) // 2, sx(36), cs, 1, RT_HALIGN_CENTER | RT_VALIGN_CENTER,
+                        str(num), chip_ink, chip, chip, chip_ink))
+        if isinstance(picon, str) and not no_picon_col:
+            res.append((T, sx(68), gy, sx(112), ch, 0, RT_HALIGN_CENTER | RT_VALIGN_CENTER,
+                        picon, chip_ink, chip_ink))
+        elif picon and not no_picon_col:
+            res.append((eListboxPythonMultiContent.TYPE_PIXMAP_ALPHATEST, sx(68), gy + sy(6), sx(112), ch - sy(12),
+                        picon, None, None, BC_PICON_FLAGS))
+        if no_picon_col:
+            tx = sx(72) if num else sx(26)
+        else:
+            tx = sx(196)
+    tw = w - tx - sx(16)
+    if line2:
+        res.append((T, tx, gy + sy(5), tw, sy(36), 0, RT_HALIGN_LEFT | RT_VALIGN_CENTER, line1 or u"", txt, txt_sel))
+        res.append((T, tx, gy + sy(41), tw, sy(28), 1, RT_HALIGN_LEFT | RT_VALIGN_CENTER, line2, sub, sub_sel))
+    else:
+        res.append((T, tx, gy, tw, ch, 0, RT_HALIGN_LEFT | RT_VALIGN_CENTER, line1 or u"", txt, txt_sel))
+    return res
+
+
+def ss_badge_age_text(screen):
+    """Text of the vNext 'updated ... ago' badge. The badge has its own spinner
+    icon, so the text arrow is dropped there (it showed two arrows); without the
+    spinner image the arrow stays."""
+    txt = getattr(screen, "update_age_text", u"") or u""
+    ok = getattr(screen, "_ss_spinner_ok", None)
+    if ok is None:
+        try:
+            ok = bool(getattr(screen, "is_vnext_theme", False)) and os.path.exists(
+                screen.vnext_asset("header", "badge_refresh_0.png"))
+        except Exception:
+            ok = False
+        screen._ss_spinner_ok = ok
+    if ok and txt.startswith(u"\u21bb"):
+        txt = txt[1:].lstrip()
+    return txt
+
+
+def ss_plugin_icon():
+    """Plugin-browser icon. Enigma2's icon slot is 2.5:1 (100x40 in 720p units,
+    150x60 on FHD, 200x80 on WQHD); OpenATV's grid stretches the icon to it, so
+    the PNGs are 2.5:1 with the 3:2 artwork centred."""
+    try:
+        from enigma import getDesktop
+        if getDesktop(0).size().width() >= 2560 and os.path.exists(
+                resolveFilename(SCOPE_PLUGINS, "Extensions/SimplySports/picon_wqhd.png")):
+            return "picon_wqhd.png"
+    except Exception:
+        pass
+    return "picon.png"
+
+
 import json
 import datetime
 import math
@@ -258,7 +809,7 @@ FIREBASE_URL = "https://simplysports-votes-default-rtdb.europe-west1.firebasedat
 # this version (it rejects writes from older ones). See FIREBASE_SETUP.md.
 FIREBASE_WEB_API_KEY = "AIzaSyDTo90doEeXZvHcyB2w71cAKo92Eiq7HZs"   # project simplysports-votes
 FIREBASE_AUTH_FILE = "/etc/enigma2/simplysports_auth.json"
-VERSION = "7.4"
+VERSION = "7.5"
 
 # ==============================================================================
 # UNIVERSAL SKIN RESOLUTION SCALER (720p, 1080p, 1440p, 4K/2160p)
@@ -1158,6 +1709,18 @@ LEAGUE_NAMES_AR = {
     u"CONMEBOL Recopa":                               u"\u0631\u064a\u0643\u0648\u0628\u0627 \u0627\u0644\u0643\u0648\u0646\u0645\u064a\u0628\u0648\u0644",
     # ── Middle East & Africa ────────────────────────────────────────────────
     u"Egyptian Premier League":                       u"\u062f\u0648\u0631\u064a \u0631\u0627\u0628\u0637\u0629 \u0627\u0644\u0623\u0646\u062f\u064a\u0629 \u0627\u0644\u0645\u0635\u0631\u064a\u0629 \u0627\u0644\u0645\u062d\u062a\u0631\u0641\u0629",
+    # v7.5: Iraqi leagues and new catalog leagues
+    u"Iraq Stars League":                             u"\u062f\u0648\u0631\u064a \u0646\u062c\u0648\u0645 \u0627\u0644\u0639\u0631\u0627\u0642",
+    u"Iraqi Premier Division League":                 u"\u0627\u0644\u062f\u0648\u0631\u064a \u0627\u0644\u0639\u0631\u0627\u0642\u064a \u0627\u0644\u0645\u0645\u062a\u0627\u0632",
+    u"Mexican Liga MX Femenil":                       u"\u0627\u0644\u062f\u0648\u0631\u064a \u0627\u0644\u0645\u0643\u0633\u064a\u0643\u064a \u0644\u0644\u0633\u064a\u062f\u0627\u062a",
+    u"English FA Cup Qualifying":                     u"\u062a\u0635\u0641\u064a\u0627\u062a \u0643\u0623\u0633 \u0627\u0644\u0627\u062a\u062d\u0627\u062f \u0627\u0644\u0625\u0646\u062c\u0644\u064a\u0632\u064a",
+    u"FA Cup Qualifying":                             u"\u062a\u0635\u0641\u064a\u0627\u062a \u0643\u0623\u0633 \u0627\u0644\u0627\u062a\u062d\u0627\u062f \u0627\u0644\u0625\u0646\u062c\u0644\u064a\u0632\u064a",
+    u"Liga MX Femenil":                               u"\u0627\u0644\u062f\u0648\u0631\u064a \u0627\u0644\u0645\u0643\u0633\u064a\u0643\u064a \u0644\u0644\u0633\u064a\u062f\u0627\u062a",
+    u"PWHL":                                          u"\u062f\u0648\u0631\u064a PWHL \u0644\u0644\u0633\u064a\u062f\u0627\u062a",
+    u"NASCAR O'Reilly Series":                        u"NASCAR - O'Reilly",
+    u"WTGL":                                          u"\u062f\u0648\u0631\u064a WTGL \u0644\u0644\u063a\u0648\u0644\u0641",
+    u"Rugby - Nations Championship":                  u"\u0627\u0644\u0631\u0643\u0628\u064a - \u0628\u0637\u0648\u0644\u0629 \u0627\u0644\u0623\u0645\u0645",
+    u"Rugby - Test Matches":                          u"\u0627\u0644\u0631\u0643\u0628\u064a - \u0627\u0644\u0645\u0628\u0627\u0631\u064a\u0627\u062a \u0627\u0644\u062f\u0648\u0644\u064a\u0629",
     u"Egyptian League Cup":                           u"\u0643\u0623\u0633 \u0631\u0627\u0628\u0637\u0629 \u0627\u0644\u0623\u0646\u062f\u064a\u0629 \u0627\u0644\u0645\u0635\u0631\u064a\u0629",
     u"Egyptian Super Cup":                            u"\u0643\u0623\u0633 \u0627\u0644\u0633\u0648\u0628\u0631 \u0627\u0644\u0645\u0635\u0631\u064a",
     u"Saudi Pro League":                              u"\u062f\u0648\u0631\u064a \u0631\u0648\u0634\u0646 \u0627\u0644\u0633\u0639\u0648\u062f\u064a \u0644\u0644\u0645\u062d\u062a\u0631\u0641\u064a\u0646",
@@ -1221,6 +1784,8 @@ LEAGUE_NAMES_AR = {
     u"Billie Jean King Cup":                          u"\u0643\u0623\u0633 \u0628\u064a\u0644\u064a \u062c\u064a\u0646 \u0643\u064a\u0646\u063a",
     # ── Rugby ───────────────────────────────────────────────────────────────
     u"Rugby - Six Nations":                           u"\u0627\u0644\u0631\u0643\u0628\u064a - \u0628\u0637\u0648\u0644\u0629 \u0627\u0644\u0633\u062a \u0623\u0645\u0645",
+    u"Rugby - United Rugby Championship":             u"\u0627\u0644\u0631\u0643\u0628\u064a - \u0628\u0637\u0648\u0644\u0629 \u0627\u0644\u0631\u0643\u0628\u064a \u0627\u0644\u0645\u062a\u062d\u062f\u0629",
+    u"Six Nations":                                   u"\u0627\u0644\u0631\u0643\u0628\u064a - \u0628\u0637\u0648\u0644\u0629 \u0627\u0644\u0633\u062a \u0623\u0645\u0645",
     u"Rugby - World Cup":                             u"\u0627\u0644\u0631\u0643\u0628\u064a - \u0643\u0623\u0633 \u0627\u0644\u0639\u0627\u0644\u0645",
     u"Rugby - Super Rugby":                           u"\u0627\u0644\u0631\u0643\u0628\u064a - \u0627\u0644\u0633\u0648\u0628\u0631 \u0631\u0643\u0628\u064a",
     u"Rugby - Premiership":                           u"\u0627\u0644\u0631\u0643\u0628\u064a - \u0627\u0644\u062f\u0648\u0631\u064a \u0627\u0644\u0645\u0645\u062a\u0627\u0632",
@@ -1515,6 +2080,16 @@ def fetch_soccer_teams_threaded(league_slug, on_result):
             return None
 
         teams = []
+
+        # v7.5: Iraqi leagues - the clubs on the official site's current matchday
+        if str(league_slug).startswith("isl."):
+            try:
+                if _isl is not None:
+                    teams = _isl.teams(league_slug, "ar" if PLUGIN_LANGUAGE == "ar" else "en")
+            except Exception as e:
+                log_dbg("[FavTeams] Iraqi league teams failed for {}: {}".format(league_slug, e))
+            reactor.callFromThread(on_result, teams)
+            return
 
         if league_slug == "epl.1" or str(league_slug).startswith("epl"):
             teams = [
@@ -2457,48 +3032,283 @@ GEMINI_MODELS = ["gemini-3.6-flash", "gemini-2.5-flash", "gemini-2.0-flash", "ge
 GROQ_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3.6-27b", "openai/gpt-oss-120b"]
 
 
+# ==============================================================================
+# v7.5 AI QUOTA - several API keys, per-key/per-model rests, daily usage
+# Groq Free tier from 14 Dec 2026: 10 requests/min and 100 requests/day for EACH
+# model, per ORGANIZATION. Keys from different Groq accounts add up; keys from the
+# same account share one quota. A 429 rests only that key+model, for the time Groq
+# names ('Please try again in 1m26.4s'), or until midnight UTC for a daily limit.
+# ==============================================================================
+AI_USAGE_FILE = "/etc/enigma2/simply_sports_ai_usage.json"
+AI_DAILY_LIMITS = [0, 25, 50, 100, 200, 400]          # 0 = no limit
+AI_EVENT_KINDS = ("news", "goal", "start", "end", "wp")
+AI_EVENT_DEFAULTS = {"news": True, "goal": True, "start": True, "end": True, "wp": True}
+
+
+def _ai_txt(en, ar):
+    return ar if PLUGIN_LANGUAGE == "ar" else en
+
+
+def _ai_key_provider(key):
+    """'groq' for gsk_ keys, 'gemini' for AIza keys, '' when unknown."""
+    k = (key or "").strip()
+    if k.startswith("gsk_"):
+        return "groq"
+    if k.startswith("AIza"):
+        return "gemini"
+    return ""
+
+
+def _ai_mask(key):
+    k = (key or "").strip()
+    return ("****" + k[-4:]) if len(k) > 4 else "****"
+
+
+def _ai_utc_day():
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def _ai_secs_to_utc_midnight():
+    return int(86400 - (time.time() % 86400)) + 5
+
+
+_AI_TRY_AGAIN_RE = re.compile(r"try again in\s*(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:(\d+(?:\.\d+)?)s)?", re.I)
+
+
+def _ai_retry_seconds(e):
+    """How long a rate-limited key+model rests: Groq's 'retry-after' header or its
+    'Please try again in 1m26.4s' text; until midnight UTC for a daily limit."""
+    secs = 0.0
+    try:
+        hdrs = getattr(e, 'headers', None) or getattr(e, 'hdrs', None)
+        ra = hdrs.get('retry-after') if hdrs is not None else None
+        if ra:
+            secs = float(ra)
+    except Exception:
+        pass
+    body = _ai_http_error_body(e) or ""
+    m = _AI_TRY_AGAIN_RE.search(body)
+    if m and any(m.groups()):
+        secs = max(secs, int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + float(m.group(3) or 0))
+    if secs <= 0:
+        low = body.lower()
+        secs = _ai_secs_to_utc_midnight() if ("per day" in low or "(rpd)" in low or "(tpd)" in low) else 60
+    return int(secs) + 1
+
+
+class AIRateLimited(Exception):
+    """Every key and model of the provider is resting after a 429."""
+    code = 429
+
+    def __init__(self, wait=0):
+        self.wait = int(wait or 0)
+        Exception.__init__(self, "All API keys/models are rate limited - next one free in {} min".format(
+            max(1, (self.wait + 59) // 60)))
+
+
+def _ai_limit_message(e):
+    """Text for the error toast when no key/model is free."""
+    wait = int(getattr(e, 'wait', 0) or 0)
+    if wait > 0:
+        mins = max(1, (wait + 59) // 60)
+        return _ai_txt("All AI keys reached their limit - next one free in {} min. "
+                       "Add a key from another account or switch provider.".format(mins),
+                       u"\u0648\u0635\u0644\u062a \u0643\u0644 \u0627\u0644\u0645\u0641\u0627\u062a\u064a\u062d \u0625\u0644\u0649 \u062d\u062f\u0647\u0627 - \u0623\u0642\u0631\u0628 \u0645\u0641\u062a\u0627\u062d \u064a\u0639\u0648\u062f \u0628\u0639\u062f {} \u062f\u0642\u064a\u0642\u0629. "
+                       u"\u0623\u0636\u0641 \u0645\u0641\u062a\u0627\u062d\u0627\u064b \u0645\u0646 \u062d\u0633\u0627\u0628 \u0622\u062e\u0631 \u0623\u0648 \u063a\u064a\u0651\u0631 \u0627\u0644\u0645\u0632\u0648\u0651\u062f.".format(mins))
+    return _ai_txt("Rate limited by AI provider. Please wait a few minutes or switch to another provider.",
+                   u"\u062a\u0645 \u062a\u062c\u0627\u0648\u0632 \u062d\u062f \u0627\u0644\u0637\u0644\u0628\u0627\u062a \u0644\u062f\u0649 \u0627\u0644\u0645\u0632\u0648\u0651\u062f. \u0627\u0646\u062a\u0638\u0631 \u0642\u0644\u064a\u0644\u0627\u064b \u0623\u0648 \u063a\u064a\u0651\u0631 \u0627\u0644\u0645\u0632\u0648\u0651\u062f.")
+
+
+class AIQuota(object):
+    """Shared by every AI call (thread safe): which key+model pairs are resting, and
+    how many AI lines were produced today (UTC; saved, so a GUI restart keeps it)."""
+
+    def __init__(self, path=AI_USAGE_FILE):
+        self.path = path
+        self.lock = threading.Lock()
+        self.cool = {}            # (key, model) -> (unix time it may be used again, 'rate'|'bad')
+        self.day = _ai_utc_day()
+        self.total = 0
+        self.per = {}             # "****abcd|model" -> lines today
+        self._rr = 0
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self.path, "r") as f:
+                data = json.load(f)
+            if data.get("day") == self.day:
+                self.total = int(data.get("total", 0))
+                self.per = dict(data.get("per") or {})
+        except Exception:
+            pass
+
+    def _save(self):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"day": self.day, "total": self.total, "per": self.per}, f)
+            os.rename(tmp, self.path)
+        except Exception:
+            pass
+
+    def _roll(self):
+        today = _ai_utc_day()
+        if today != self.day:
+            self.day, self.total, self.per = today, 0, {}
+
+    def count(self, key, model):
+        with self.lock:
+            self._roll()
+            self.total += 1
+            slot = _ai_mask(key) + "|" + model
+            self.per[slot] = self.per.get(slot, 0) + 1
+            self._save()
+
+    def calls_today(self):
+        with self.lock:
+            self._roll()
+            return self.total
+
+    def resting(self, key, model):
+        """'rate' or 'bad' while the key+model rests, else None."""
+        until, why = self.cool.get((key, model), (0, None))
+        return why if until > time.time() else None
+
+    def rest(self, key, model, secs, why="rate"):
+        with self.lock:
+            self.cool[(key, model)] = (time.time() + max(1, int(secs)), why)
+
+    def next_free_in(self, keys, models):
+        now = time.time()
+        waits = [self.cool[(k, m)][0] - now for k in keys for m in models
+                 if (k, m) in self.cool and self.cool[(k, m)][1] == "rate"]
+        waits = [w for w in waits if w > 0]
+        return int(min(waits)) if waits else 0
+
+    def rotation(self, keys):
+        """Keys starting with the next one in turn, so calls spread over the accounts."""
+        if not keys:
+            return []
+        with self.lock:
+            start = self._rr % len(keys)
+            self._rr += 1
+        return keys[start:] + keys[:start]
+
+    def report(self, keys, models):
+        """Per-key lines for the 'Today' box in AI Mode settings."""
+        lines = []
+        with self.lock:
+            self._roll()
+            now = time.time()
+            for k in keys:
+                parts = []
+                for m in models:
+                    n = self.per.get(_ai_mask(k) + "|" + m, 0)
+                    until, why = self.cool.get((k, m), (0, None))
+                    left = until - now
+                    if n or left > 0:
+                        txt = u"{} {}".format(m.split("/")[-1], n)
+                        if left > 0:
+                            txt += (_ai_txt(" (key refused)", u" (\u0645\u0641\u062a\u0627\u062d \u0645\u0631\u0641\u0648\u0636)") if why == "bad" else
+                                    _ai_txt(" (rest {} min)", u" (\u0631\u0627\u062d\u0629 {} \u062f)").format(max(1, int(left + 59) // 60)))
+                        parts.append(txt)
+                lines.append(u"{}: {}".format(_ai_mask(k), u", ".join(parts) if parts else u"0"))
+        return lines
+
+
+AI_QUOTA = AIQuota()
+
+
+def _ai_resolve_keys(api_key, provider):
+    """Every API key to rotate over for this provider: the given key(s) plus the keys
+    saved in AI Mode settings. Keys that belong to another provider are left out."""
+    src = list(api_key) if isinstance(api_key, (list, tuple)) else [api_key]
+    try:
+        src += list(getattr(global_sports_monitor, 'ai_api_keys', []) or [])
+    except Exception:
+        pass
+    keys = []
+    for k in src:
+        k = (k or "").strip()
+        if k and k not in keys and _ai_key_provider(k) in ("", provider):
+            keys.append(k)
+    return keys
+
+
 def _ai_request(api_key, provider, system, user, settings):
-    """One pass over the provider's models (blocking). Returns cleaned text or "".
-    A missing model moves on to the next one; a 400 is retried once in the plain
-    form; other errors (429 included) are raised to the caller."""
+    """One pass over the provider's models and API keys (blocking). Returns cleaned text or "".
+
+    v7.5: api_key may be one key or a list; the keys saved in AI Mode settings are added
+    (_ai_resolve_keys). Models are tried best first; for each model every key is tried,
+    starting with the next key in rotation. A 429 rests that key+model (_ai_retry_seconds)
+    and moves on; a refused key (401/403) is skipped for an hour; a missing model moves on
+    to the next model; a 400 is retried once in the plain form; other errors are raised.
+    When every key+model is resting, raises AIRateLimited (code 429, .wait seconds)."""
     if provider == "gemini":
         models, make, read = GEMINI_MODELS, _gemini_body, _gemini_text
     elif provider == "groq":
         models, make, read = GROQ_MODELS, _groq_body, _groq_text
     else:
         return ""
+    keys = _ai_resolve_keys(api_key, provider)
+    if not keys:
+        return ""
     last_exc = None
+    limited = False
     for model in models:
-        try:
-            if provider == "gemini":
-                url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-                       "{}:generateContent?key={}".format(model, api_key))
-                headers = {}
-            else:
-                url = "https://api.groq.com/openai/v1/chat/completions"
-                headers = {"Authorization": "Bearer " + api_key}
-            try:
-                data = _ai_http_post(url, make(model, system, user, settings, True), headers, settings["timeout"])
-            except Exception as e_cfg:
-                if getattr(e_cfg, 'code', 0) != 400:
-                    raise
-                log_dbg("[AI Mode] {} refused the tuned request, retrying plain: {}".format(
-                    model, _ai_http_error_body(e_cfg)[:200]))
-                data = _ai_http_post(url, make(model, system, user, settings, False), headers, settings["timeout"])
-            cleaned = clean_ai_text(read(data))
-            if cleaned:
-                return cleaned
-            log_dbg("[AI Mode] {} model {} returned no usable text, trying next fallback...".format(provider, model))
-        except Exception as e:
-            last_exc = e
-            code = getattr(e, 'code', 0)
-            body = _ai_http_error_body(e).lower()
-            missing = (code == 404 or "not found" in body or "no longer available" in body
-                       or "model_not_found" in body or "does not exist" in body or "decommissioned" in body)
-            if missing and model != models[-1]:
-                log_dbg("[AI Mode] {} model {} unavailable ({}), trying next fallback...".format(provider, model, code))
+        for key in AI_QUOTA.rotation(keys):
+            why = AI_QUOTA.resting(key, model)
+            if why:
+                limited = limited or why == "rate"
                 continue
-            raise
+            try:
+                if provider == "gemini":
+                    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+                           "{}:generateContent?key={}".format(model, key))
+                    headers = {}
+                else:
+                    url = "https://api.groq.com/openai/v1/chat/completions"
+                    headers = {"Authorization": "Bearer " + key}
+                try:
+                    data = _ai_http_post(url, make(model, system, user, settings, True), headers, settings["timeout"])
+                except Exception as e_cfg:
+                    if getattr(e_cfg, 'code', 0) != 400:
+                        raise
+                    log_dbg("[AI Mode] {} refused the tuned request, retrying plain: {}".format(
+                        model, _ai_http_error_body(e_cfg)[:200]))
+                    data = _ai_http_post(url, make(model, system, user, settings, False), headers, settings["timeout"])
+                AI_QUOTA.count(key, model)
+                cleaned = clean_ai_text(read(data))
+                if cleaned:
+                    return cleaned
+                log_dbg("[AI Mode] {} model {} returned no usable text, trying next fallback...".format(provider, model))
+                break                                       # next model
+            except Exception as e:
+                last_exc = e
+                code = getattr(e, 'code', 0)
+                body = _ai_http_error_body(e).lower()
+                if code == 429:
+                    secs = _ai_retry_seconds(e)
+                    AI_QUOTA.rest(key, model, secs, "rate")
+                    limited = True
+                    log_dbg("[AI Mode] {} key {} model {} rate limited, resting {} s - trying the next key/model".format(
+                        provider, _ai_mask(key), model, secs))
+                    continue
+                if code in (401, 403):
+                    for m in models:
+                        AI_QUOTA.rest(key, m, 3600, "bad")
+                    log_dbg("[AI Mode] {} key {} refused ({}) - skipped for an hour".format(
+                        provider, _ai_mask(key), code))
+                    continue
+                missing = (code == 404 or "not found" in body or "no longer available" in body
+                           or "model_not_found" in body or "does not exist" in body or "decommissioned" in body)
+                if missing:
+                    log_dbg("[AI Mode] {} model {} unavailable ({}), trying next fallback...".format(provider, model, code))
+                    break                                   # next model
+                raise
+    if limited:
+        raise AIRateLimited(AI_QUOTA.next_free_in(keys, models))
     if last_exc:
         raise last_exc
     return ""
@@ -2546,10 +3356,9 @@ def call_ai_api_threaded(api_key, provider, prompt, on_result, kind=None, includ
             except Exception as e:
                 if getattr(e, 'code', 0) != 429:
                     raise
-                if not retry_on_429:
+                if not retry_on_429 or getattr(e, 'wait', 0) > 60:
                     log_dbg("[AI Mode] Rate limited (429); {} line skipped".format(kind))
-                    _done("ERROR: Rate limited by AI provider. "
-                          "Please wait a few minutes or switch to another provider.")
+                    _done("ERROR: " + _ai_limit_message(e))
                     return
                 log_dbg("[AI Mode] Rate limited (429). Retrying in 30s...")
                 time.sleep(30)
@@ -2615,7 +3424,7 @@ except ImportError:
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
-CURRENT_VERSION = "7.4"
+CURRENT_VERSION = "7.5"
 # v7.2: Alert Options (which matches/events, quiet hours, exciting games only, spoiler guard, overlay toasts that keep
 # the remote), follow a match, no polling or alerts in standby, on-time reminders, favourite-team and line-ups alerts,
 # timezone-correct fixtures and live match details; result checking after full time, World Cup points by stage,
@@ -2623,6 +3432,13 @@ CURRENT_VERSION = "7.4"
 # (RED in the leaderboard); channel guide uses the box EPG search, an XMLTV time window and a cached guide download.
 # AI Mode: goal / kick-off / full-time lines built on worked-out facts (equaliser, comeback, late winner, red cards,
 # form, odds, the viewer's pick), separate system prompts and tuned settings for Gemini and Groq, varied news lines.
+# v7.5: Broadcasting channels from YOUR bouquets - EPG matches first, then the channels announced for the match
+#       (LiveSoccerTV used only as a reference) and the league's broadcasters (channels/rights.json), each with
+#       satellite, frequency and commentator; announced channels missing from the bouquets listed last with their
+#       frequency. Best channel preselected: OK or 1-9 zaps. channels/ data refreshed from the GitHub repo.
+#       AI Mode: choose what the AI comments on (news, goals, kick-off, full-time, Watch Party), favourite teams
+#       only, a daily limit and a usage counter; several API keys rotate - a rate-limited key+model rests for the
+#       time Groq names and the next key/model is used (Groq Free: 100 requests/day per model per account).
 # v7.4: FantasyScore - full-screen fan score predictions for today's soccer (Blue), one vote per
 #       match, community averages, cheers with the last 3 names per side, Fantasy League (+3 exact / +1 result).
 #       The Watch Party screen (reactions polled every 5 s) is no longer opened.
@@ -2670,6 +3486,10 @@ def scale_skin_xml(xml_string, base_w=1920, base_h=1080):
         string_types = (str, bytes)
     if not isinstance(xml_string, string_types):
         return xml_string
+    try:
+        _ss_sync_display()    # v7.5: font and scale after a run-time skin reload (Umbra)
+    except NameError:
+        pass
     try:
         from enigma import getDesktop
         desktop_size = getDesktop(0).size()
@@ -2782,6 +3602,36 @@ def load_fallback_font():
 # Call font loader at module load time
 load_fallback_font()
 
+
+def _ss_sync_display():
+    """v7.5: follow a skin reload made at run time. OpenATV 8 reloads the whole
+    skin when Umbra starts or changes its layout/style: every font is cleared,
+    SimplySportFont included (text set from code then draws nothing), and the
+    desktop can change size after the plugin was imported (FHD -> WQHD). The font
+    is registered again and sx()/sy()/sf() follow the current desktop."""
+    global SCREEN_WIDTH, SCREEN_HEIGHT, SCALE_X, SCALE_Y
+    try:
+        w, h, kx, ky = get_skin_resolution()
+        if w > 0 and h > 0:
+            SCREEN_WIDTH, SCREEN_HEIGHT, SCALE_X, SCALE_Y = w, h, kx, ky
+    except Exception:
+        pass
+    try:
+        from enigma import getFontFaces
+        faces = getFontFaces()
+    except Exception:
+        faces = None          # image without getFontFaces(): nothing to check
+    if faces is not None and "SimplySportFont" not in faces:
+        load_fallback_font()
+
+
+try:
+    import skin as _ss_e2skin
+    if isinstance(getattr(_ss_e2skin, "onReload", None), list):
+        _ss_e2skin.onReload.append(_ss_sync_display)
+except Exception:
+    pass
+
 # ==============================================================================
 # DEBUG LOGGING
 # ==============================================================================
@@ -2806,6 +3656,83 @@ def log_dbg(msg):
         _dbg_logger.debug(str(msg))
     except:
         pass
+
+
+# ==============================================================================
+# v7.5 BROADCASTING CHANNELS FROM YOUR BOUQUETS - channels/ sub-package
+# Finds the match's broadcasters among the user's OWN bouquet channels (EPG
+# titles, the league's broadcasters from rights.json, LiveSoccerTV as a background
+# reference) with satellite frequency and commentator.
+# Optional: without channels/ every screen behaves exactly like v7.4.
+# ==============================================================================
+try:
+    from .channels.broadcast_info import BroadcastInfo as _BroadcastInfo
+    from .channels.bouquet_match import league_slug_from_url as _bc_league_slug
+except Exception:
+    _BroadcastInfo = None
+    _bc_league_slug = None
+
+# v7.5: Iraqi leagues (not on ESPN) from the official site - isl_league.py
+try:
+    from . import isl_league as _isl
+except Exception:
+    _isl = None
+
+BC_TP_URL = GITHUB_BASE_URL + "channels/channels_tp.json"
+BC_COMM_URL = GITHUB_BASE_URL + "channels/commentators.json"
+BC_RIGHTS_URL = GITHUB_BASE_URL + "channels/rights.json"
+_BC_INFO = None
+
+
+def get_broadcast_info():
+    """Shared BroadcastInfo, or None when the channels/ sub-package isn't installed."""
+    global _BC_INFO
+    if _BC_INFO is None and _BroadcastInfo is not None:
+        try:
+            _BC_INFO = _BroadcastInfo(tp_url=BC_TP_URL, comm_url=BC_COMM_URL,
+                                      rights_url=BC_RIGHTS_URL, log=log_dbg)
+        except Exception as e:
+            log_dbg("[BC] init failed: {}".format(e))
+    return _BC_INFO
+
+
+def _bc_match_args(event):
+    """ESPN event -> lookup keys. The date is ESPN's UTC date (same as add_commentator.py)."""
+    if not event:
+        return {}
+    try:
+        comps = event.get('competitions', [{}])[0].get('competitors', [])
+        home = next((c for c in comps if c.get('homeAway') == 'home'), {}).get('team', {}).get('displayName', u'')
+        away = next((c for c in comps if c.get('homeAway') == 'away'), {}).get('team', {}).get('displayName', u'')
+        return dict(espn_id=str(event.get('id') or u''),
+                    date=(event.get('date') or u'')[:10], home=home, away=away)
+    except Exception:
+        return {}
+
+
+def _bc_lang():
+    return "ar" if PLUGIN_LANGUAGE == "ar" else "en"
+
+
+def _bc_comm_label():
+    info = get_broadcast_info()
+    try:
+        return info.label("comm", _bc_lang()) if info else u"Comm"
+    except Exception:
+        return u"Comm"
+
+
+def _bc_league(event):
+    """(ESPN league slug, league name) of an event, for channels/rights.json."""
+    if not event:
+        return (u"", u"")
+    slug = u""
+    try:
+        if _bc_league_slug:
+            slug = _bc_league_slug(event.get('league_url') or u"")
+    except Exception:
+        pass
+    return (slug, event.get('league_name') or u"")
 
 
 # ==============================================================================
@@ -2935,6 +3862,7 @@ DATA_SOURCES = [
     ("League One", "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.3/scoreboard"),
     ("League Two", "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.4/scoreboard"),
     ("FA Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.fa/scoreboard"),
+    ("FA Cup Qualifying", "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.fa_qual/scoreboard"),
     ("Carabao Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.league_cup/scoreboard"),
     ("Community Shield", "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.charity/scoreboard"),
     ("Women's Super League", "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.w.1/scoreboard"),
@@ -2953,7 +3881,6 @@ DATA_SOURCES = [
     ("Italian Supercoppa", "https://site.api.espn.com/apis/site/v2/sports/soccer/ita.super_cup/scoreboard"),
     ("Bundesliga", "https://site.api.espn.com/apis/site/v2/sports/soccer/ger.1/scoreboard"),
     ("2. Bundesliga", "https://site.api.espn.com/apis/site/v2/sports/soccer/ger.2/scoreboard"),
-    ("3. Liga", "https://site.api.espn.com/apis/site/v2/sports/soccer/ger.3/scoreboard"),
     ("DFB Pokal", "https://site.api.espn.com/apis/site/v2/sports/soccer/ger.dfb_pokal/scoreboard"),
     ("German Supercup", "https://site.api.espn.com/apis/site/v2/sports/soccer/ger.super_cup/scoreboard"),
     ("Ligue 1", "https://site.api.espn.com/apis/site/v2/sports/soccer/fra.1/scoreboard"),
@@ -2965,9 +3892,7 @@ DATA_SOURCES = [
     ("KNVB Beker", "https://site.api.espn.com/apis/site/v2/sports/soccer/ned.cup/scoreboard"),
     ("Johan Cruyff Shield", "https://site.api.espn.com/apis/site/v2/sports/soccer/ned.supercup/scoreboard"),
     ("Primeira Liga", "https://site.api.espn.com/apis/site/v2/sports/soccer/por.1/scoreboard"),
-    ("Liga 2 Portugal", "https://site.api.espn.com/apis/site/v2/sports/soccer/por.2/scoreboard"),
     ("Taca de Portugal", "https://site.api.espn.com/apis/site/v2/sports/soccer/por.taca.portugal/scoreboard"),
-    ("Taca de Liga", "https://site.api.espn.com/apis/site/v2/sports/soccer/por.liga_cup/scoreboard"),
     ("Scottish Premiership", "https://site.api.espn.com/apis/site/v2/sports/soccer/sco.1/scoreboard"),
     ("Scottish Championship", "https://site.api.espn.com/apis/site/v2/sports/soccer/sco.2/scoreboard"),
     ("Scottish League One", "https://site.api.espn.com/apis/site/v2/sports/soccer/sco.3/scoreboard"),
@@ -2976,26 +3901,21 @@ DATA_SOURCES = [
     ("Scottish League Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/sco.cis/scoreboard"),
     ("Scottish Challenge Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/sco.challenge/scoreboard"),
     ("Super Lig", "https://site.api.espn.com/apis/site/v2/sports/soccer/tur.1/scoreboard"),
-    ("Turkish Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/tur.cup/scoreboard"),
     ("Belgian Pro League", "https://site.api.espn.com/apis/site/v2/sports/soccer/bel.1/scoreboard"),
-    ("Belgian Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/bel.cup/scoreboard"),
     ("Austrian Bundesliga", "https://site.api.espn.com/apis/site/v2/sports/soccer/aut.1/scoreboard"),
     ("Swiss Super League", "https://site.api.espn.com/apis/site/v2/sports/soccer/sui.1/scoreboard"),
     ("Danish Superliga", "https://site.api.espn.com/apis/site/v2/sports/soccer/den.1/scoreboard"),
     ("Swedish Allsvenskan", "https://site.api.espn.com/apis/site/v2/sports/soccer/swe.1/scoreboard"),
     ("Norwegian Eliteserien", "https://site.api.espn.com/apis/site/v2/sports/soccer/nor.1/scoreboard"),
     ("Greek Super League", "https://site.api.espn.com/apis/site/v2/sports/soccer/gre.1/scoreboard"),
-    ("Czech First League", "https://site.api.espn.com/apis/site/v2/sports/soccer/cze.1/scoreboard"),
-    ("Polish Ekstraklasa", "https://site.api.espn.com/apis/site/v2/sports/soccer/pol.1/scoreboard"),
     ("Russian Premier League", "https://site.api.espn.com/apis/site/v2/sports/soccer/rus.1/scoreboard"),
-    ("Ukrainian Premier League", "https://site.api.espn.com/apis/site/v2/sports/soccer/ukr.1/scoreboard"),
     ("MLS", "https://site.api.espn.com/apis/site/v2/sports/soccer/usa.1/scoreboard"),
     ("USL Championship", "https://site.api.espn.com/apis/site/v2/sports/soccer/usa.usl.1/scoreboard"),
     ("NWSL", "https://site.api.espn.com/apis/site/v2/sports/soccer/usa.nwsl/scoreboard"),
     ("NWSL Challenge Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/usa.nwsl.cup/scoreboard"),
     ("U.S. Open Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/usa.open/scoreboard"),
-    ("Canadian Premier League", "https://site.api.espn.com/apis/site/v2/sports/soccer/can.1/scoreboard"),
     ("Liga MX", "https://site.api.espn.com/apis/site/v2/sports/soccer/mex.1/scoreboard"),
+    ("Liga MX Femenil", "https://site.api.espn.com/apis/site/v2/sports/soccer/mex.w.1/scoreboard"),
     ("Concacaf Champions Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/concacaf.champions/scoreboard"),
     ("Concacaf Gold Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/concacaf.gold/scoreboard"),
     ("Concacaf Nations League", "https://site.api.espn.com/apis/site/v2/sports/soccer/concacaf.nations.league/scoreboard"),
@@ -3014,10 +3934,12 @@ DATA_SOURCES = [
     ("Copa Sudamericana", "https://site.api.espn.com/apis/site/v2/sports/soccer/conmebol.sudamericana/scoreboard"),
     ("Copa America", "https://site.api.espn.com/apis/site/v2/sports/soccer/conmebol.america/scoreboard"),
     ("Egyptian Premier League", "epl://api"),
+    # v7.5: Iraqi leagues from the official site (isl_league.py); not on ESPN
+    ("Iraq Stars League", "isl://sports/soccer/isl.1/scoreboard"),
+    ("Iraqi Premier Division League", "isl://sports/soccer/isl.2/scoreboard"),
     ("Saudi Pro League", "https://site.api.espn.com/apis/site/v2/sports/soccer/ksa.1/scoreboard"),
     ("Saudi Kings Cup", "https://site.api.espn.com/apis/site/v2/sports/soccer/ksa.kings.cup/scoreboard"),
     ("J1 League Japan", "https://site.api.espn.com/apis/site/v2/sports/soccer/jpn.1/scoreboard"),
-    ("K League 1 Korea", "https://site.api.espn.com/apis/site/v2/sports/soccer/kor.1/scoreboard"),
     ("Chinese Super League", "https://site.api.espn.com/apis/site/v2/sports/soccer/chn.1/scoreboard"),
     ("Indian Super League", "https://site.api.espn.com/apis/site/v2/sports/soccer/ind.1/scoreboard"),
     ("A-League Australia", "https://site.api.espn.com/apis/site/v2/sports/soccer/aus.1/scoreboard"),
@@ -3037,28 +3959,31 @@ DATA_SOURCES = [
     ("UFL", "https://site.api.espn.com/apis/site/v2/sports/football/ufl/scoreboard"),
     ("MLB", "https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/scoreboard"),
     ("NHL", "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard"),
+    ("PWHL", "https://site.api.espn.com/apis/site/v2/sports/hockey/pwhl/scoreboard"),
     ("Formula 1", "https://site.api.espn.com/apis/site/v2/sports/racing/f1/scoreboard"),
     ("NASCAR Cup", "https://site.api.espn.com/apis/site/v2/sports/racing/nascar-premier/scoreboard"),
+    ("NASCAR O'Reilly Series", "https://site.api.espn.com/apis/site/v2/sports/racing/nascar-secondary/scoreboard"),
+    ("NASCAR Trucks", "https://site.api.espn.com/apis/site/v2/sports/racing/nascar-truck/scoreboard"),
     ("IndyCar", "https://site.api.espn.com/apis/site/v2/sports/racing/irl/scoreboard"),
     ("UFC / MMA", "https://site.api.espn.com/apis/site/v2/sports/mma/ufc/scoreboard"),
     ("Boxing", "https://site.api.espn.com/apis/site/v2/sports/boxing/scoreboard"),
     ("PGA Tour", "https://site.api.espn.com/apis/site/v2/sports/golf/pga/scoreboard"),
     ("LPGA Tour", "https://site.api.espn.com/apis/site/v2/sports/golf/lpga/scoreboard"),
     ("Euro Tour", "https://site.api.espn.com/apis/site/v2/sports/golf/eur/scoreboard"),
+    ("WTGL", "https://site.api.espn.com/apis/site/v2/sports/golf/wtgl/scoreboard"),
     ("ATP Tennis", "https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard"),
     ("WTA Tennis", "https://site.api.espn.com/apis/site/v2/sports/tennis/wta/scoreboard"),
-    ("Davis Cup", "https://site.api.espn.com/apis/site/v2/sports/tennis/davis/scoreboard"),
-    ("Billie Jean King Cup", "https://site.api.espn.com/apis/site/v2/sports/tennis/fed/scoreboard"),
     # Rugby
-    ("Rugby - Six Nations", "https://site.api.espn.com/apis/site/v2/sports/rugby/270557/scoreboard"),
+    ("Rugby - Six Nations", "https://site.api.espn.com/apis/site/v2/sports/rugby/180659/scoreboard"),
+    ("Rugby - Nations Championship", "https://site.api.espn.com/apis/site/v2/sports/rugby/17567/scoreboard"),
+    ("Rugby - Test Matches", "https://site.api.espn.com/apis/site/v2/sports/rugby/289234/scoreboard"),
+    ("Rugby - United Rugby Championship", "https://site.api.espn.com/apis/site/v2/sports/rugby/270557/scoreboard"),
     ("Rugby - World Cup", "https://site.api.espn.com/apis/site/v2/sports/rugby/164205/scoreboard"),
     ("Rugby - Super Rugby", "https://site.api.espn.com/apis/site/v2/sports/rugby/242041/scoreboard"),
     ("Rugby - Premiership", "https://site.api.espn.com/apis/site/v2/sports/rugby/267979/scoreboard"),
-    ("Rugby - Pro14", "https://site.api.espn.com/apis/site/v2/sports/rugby/270559/scoreboard"),
-    ("Rugby - Top 14", "https://site.api.espn.com/apis/site/v2/sports/rugby/270560/scoreboard"),
+    ("Rugby - Top 14", "https://site.api.espn.com/apis/site/v2/sports/rugby/270559/scoreboard"),
     ("Rugby - Champions Cup", "https://site.api.espn.com/apis/site/v2/sports/rugby/271937/scoreboard"),
-    ("Rugby League - NRL", "https://site.api.espn.com/apis/site/v2/sports/rugby-league/nrl/scoreboard"),
-    ("Rugby League - Super League", "https://site.api.espn.com/apis/site/v2/sports/rugby-league/super-league/scoreboard"),
+    ("Rugby League - NRL", "https://site.api.espn.com/apis/site/v2/sports/rugby-league/3/scoreboard"),
     # Cricket
     ("Cricket - IPL", "https://site.api.espn.com/apis/site/v2/sports/cricket/ipl/scoreboard"),
     ("Cricket - T20 World Cup", "https://site.api.espn.com/apis/site/v2/sports/cricket/8604/scoreboard"),
@@ -3073,15 +3998,9 @@ DATA_SOURCES = [
     ("Lacrosse - PLL", "https://site.api.espn.com/apis/site/v2/sports/lacrosse/pll/scoreboard"),
     ("Lacrosse - NCAA Men", "https://site.api.espn.com/apis/site/v2/sports/lacrosse/mens-college-lacrosse/scoreboard"),
     ("Lacrosse - NCAA Women", "https://site.api.espn.com/apis/site/v2/sports/lacrosse/womens-college-lacrosse/scoreboard"),
-    # Additional Motorsport
-    ("MotoGP", "https://site.api.espn.com/apis/site/v2/sports/racing/motogp/scoreboard"),
-    ("Formula E", "https://site.api.espn.com/apis/site/v2/sports/racing/frmle/scoreboard"),
-    ("NASCAR Xfinity", "https://site.api.espn.com/apis/site/v2/sports/racing/nascar-xfinity/scoreboard"),
-    ("NASCAR Trucks", "https://site.api.espn.com/apis/site/v2/sports/racing/nascar-trucks/scoreboard"),
     # Additional Soccer
     ("Ireland Premier", "https://site.api.espn.com/apis/site/v2/sports/soccer/irl.1/scoreboard"),
     ("Romanian Liga I", "https://site.api.espn.com/apis/site/v2/sports/soccer/rou.1/scoreboard"),
-    ("Hungarian NB I", "https://site.api.espn.com/apis/site/v2/sports/soccer/hun.1/scoreboard"),
     ("Thailand Premier", "https://site.api.espn.com/apis/site/v2/sports/soccer/tha.1/scoreboard"),
     ("Peruvian Primera", "https://site.api.espn.com/apis/site/v2/sports/soccer/per.1/scoreboard"),
     ("Bolivian Primera", "https://site.api.espn.com/apis/site/v2/sports/soccer/bol.1/scoreboard"),
@@ -3985,15 +4904,19 @@ def build_match_snapshot(event):
         # e.g. a tennis player without a flag used to hit the NameError here).
         'h_logo_url':    event.get('h_logo_url') or (extract_team_logo(team_h.get('team', {}), 'soccer' if _is_soccer_league else 'default', h_team_id) if (h_team_id and team_h.get('team')) else ''),
         'a_logo_url':    event.get('a_logo_url') or (extract_team_logo(team_a.get('team', {}), 'soccer' if _is_soccer_league else 'default', a_team_id) if (a_team_id and team_a.get('team')) else ''),
-        'l_logo_url':    event.get('l_logo_url', ''),
+        'l_logo_url':    ss_league_logo_url(event.get('l_logo_url', '')),   # v7.5: light-on-dark version
         # Same id scheme as process_events_data (sport prefix + id) so cached logo files match
         'h_logo_id':     event.get('h_logo_id') or (format_logo_id(get_sport_id_prefix(league_url), h_team_id) if h_team_id else ''),
         'a_logo_id':     event.get('a_logo_id') or (format_logo_id(get_sport_id_prefix(league_url), a_team_id) if a_team_id else ''),
-        'l_logo_id':     event.get('l_logo_id', ''),
+        'l_logo_id':     ss_league_logo_id(event.get('l_logo_url', ''), event.get('l_logo_id', '')),
 
         # Red Cards
         'h_red_cards':   h_red_cards,
         'a_red_cards':   a_red_cards,
+
+        # v7.5: recent form for the match cards (W/D/L, up to 5)
+        'h_form':        ss_form_string(comps, 'home'),
+        'a_form':        ss_form_string(comps, 'away'),
 
         # World Cup extras
         'stage_label':      stage_label,
@@ -4195,6 +5118,9 @@ KNOWN_SOCCER_LEAGUES = {
     "ven.1": "https://a.espncdn.com/i/leaguelogos/soccer/500/1947.png",
     # Asia & Middle East & Australia
     "ksa.1": "https://a.espncdn.com/i/leaguelogos/soccer/500/2488.png",
+    # v7.5: Iraqi leagues (official site, PNG)
+    "isl.1": "https://iraqstarsleague.com/storage/leagues/P62UA4TMEYMyXLfaZ90pvCafpcU5EwdNWtxEDeCg.png",
+    "isl.2": "https://iraqstarsleague.com/storage/leagues/1sDTB7HuhCFonlMppJHhgk0Oua0Powm65VRGAzZt.png",
     "qat.1": "https://a.espncdn.com/i/leaguelogos/soccer/500/2299.png",
     "uae.pro": "https://a.espncdn.com/i/leaguelogos/soccer/500/2292.png",
     "jpn.1": "https://a.espncdn.com/i/leaguelogos/soccer/500/2199.png",
@@ -4316,15 +5242,127 @@ def get_soccer_league_logo(league_slug, league_name='', uid=''):
 # ==============================================================================
 # UNIFIED LOGO LOADER
 # ==============================================================================
+_SS_LEAGUE_LOGO_RE = re.compile(r'^(https?://a\.espncdn\.com/i/leaguelogos/[a-z0-9_\-]+)/500/(\d+\.png)$', re.I)
+
+
+def ss_dark_logos():
+    """v7.5: True when competition logos should be the light-on-dark versions:
+    every theme except a light club kit (white cards)."""
+    try:
+        return get_club_palette().get("tone", "dark") != "light"
+    except Exception:
+        return True
+
+
+def ss_league_logo_url(url):
+    """v7.5: ESPN's light-on-dark ('500-dark') version of an ESPN competition logo
+    (some are black, e.g. the Champions League: unreadable on the dark themes)."""
+    if url and ss_dark_logos():
+        m = _SS_LEAGUE_LOGO_RE.match(url)
+        if m:
+            return m.group(1) + "/500-dark/" + m.group(2)
+    return url
+
+
+def ss_league_logo_id(url, img_id):
+    """Cache id of the logo ss_league_logo_url() returns (its own file)."""
+    if url and img_id and ss_dark_logos() and _SS_LEAGUE_LOGO_RE.match(url):
+        return str(img_id) + "_dk"
+    return img_id
+
+
+def ss_logo_light_url(url):
+    """The normal logo for a '500-dark' URL: used when ESPN has no dark version."""
+    if url and "/500-dark/" in url:
+        return url.replace("/500-dark/", "/500/")
+    return None
+
+
+def ss_image_magic_ok(head):
+    """v7.5: True for the start of a PNG, JPEG or GIF file. Logos are cached as
+    <id>.png whatever they are; ePicLoad reads the real format from the file."""
+    try:
+        head = bytes(head[:4])
+    except Exception:
+        return False
+    return head == b'\x89PNG' or head[:3] == b'\xff\xd8\xff' or head == b'GIF8'
+
+
+def ss_logo_file_ok(path):
+    """A cached logo that is an image (not an error page saved by a failed download)."""
+    try:
+        if os.path.getsize(path) <= 100:
+            return False
+        with open(path, 'rb') as f:
+            return ss_image_magic_ok(f.read(4))
+    except Exception:
+        return False
+
+
+def ss_show_logo(screen, widget_name, path):
+    """v7.5: show a logo file in a Pixmap widget (mini bars, toasts, screens). It is
+    decoded by ePicLoad at the widget's real size, as the match list does (any PNG
+    colour type, JPEG, GIF; aspect ratio kept); LoadPixmap is the fallback.
+    Returns True when an image was set."""
+    try:
+        w = screen[widget_name]
+        inst = w.instance
+    except Exception:
+        return False
+    if inst is None:
+        return False
+    ptr = None
+    try:
+        sz = inst.size()
+        if sz.width() > 0 and sz.height() > 0:
+            ptr = get_scaled_pixmap(path, sz.width(), sz.height())
+    except Exception:
+        ptr = None
+    if not ptr:
+        try:
+            ptr = GLOBAL_PIXMAP_CACHE.get(path)
+            if not ptr and LoadPixmap:
+                ptr = LoadPixmap(cached=True, path=path)
+                if ptr:
+                    GLOBAL_PIXMAP_CACHE[path] = ptr
+        except Exception:
+            ptr = None
+    try:
+        keep = False
+        if hasattr(inst, "setPixmapScale"):
+            try:
+                inst.setPixmapScale(BC_PICON_FLAGS)      # scale, keep aspect ratio, centred
+                keep = True
+            except Exception:
+                keep = False
+        if not keep:
+            inst.setScale(1)
+        if ptr:
+            inst.setPixmap(ptr)
+        else:
+            inst.setPixmapFromFile(path)
+        w.show()
+        return True
+    except Exception:
+        return False
+
+
 def load_logo_to_widget(screen, widget_name, url, img_id=None, on_loaded=None, keep_existing=False):
     """
     Single shared logo loader used by ALL screens.
     Uses ID-based filename. Falls back to URL hash.
     Checks file cache first, then downloads asynchronously.
+    v7.5: a logo cached under its id is shown even without a URL; PNG, JPEG and
+    GIF files are accepted and shown at the widget's size (ss_show_logo); when a
+    competition's light-on-dark logo does not exist the normal one is fetched.
     """
     if not url:
-        try: screen[widget_name].hide()
-        except: pass
+        _cp = None
+        if img_id and str(img_id) not in ('0', ''):
+            _cp = LOGO_CACHE_DIR + "/" + str(img_id) + ".png"
+        if not (_cp and ss_logo_file_ok(_cp) and ss_show_logo(screen, widget_name, _cp)):
+            try: screen[widget_name].hide()
+            except: pass
         return
 
     if not img_id or img_id in ('0', ''):
@@ -4348,86 +5386,47 @@ def load_logo_to_widget(screen, widget_name, url, img_id=None, on_loaded=None, k
                 pass
             try:
                 active_src = file_path if (os.path.exists(file_path) and os.path.getsize(file_path) > 100) else bundled_epl
-                ptr = GLOBAL_PIXMAP_CACHE.get(active_src)
-                if not ptr and LoadPixmap:
-                    ptr = LoadPixmap(cached=True, path=active_src)
-                    if ptr: GLOBAL_PIXMAP_CACHE[active_src] = ptr
-                if ptr and screen[widget_name].instance:
-                    screen[widget_name].instance.setPixmap(ptr)
-                    screen[widget_name].instance.setScale(1)
-                elif screen[widget_name].instance:
-                    screen[widget_name].instance.setPixmapFromFile(active_src)
-                    screen[widget_name].instance.setScale(1)
-                screen[widget_name].show()
-                if on_loaded: on_loaded()
+            except Exception:
+                active_src = bundled_epl
+            if ss_show_logo(screen, widget_name, active_src):
+                try:
+                    if on_loaded: on_loaded()
+                except Exception:
+                    pass
                 return
+
+    # -------------------------------------------------------------------------
+    # CHOICE 2 (FALLBACK): Serve from disk cache. A 404/HTML page saved by an
+    # earlier failed download is deleted and fetched again.
+    # -------------------------------------------------------------------------
+    if os.path.exists(file_path):
+        if ss_logo_file_ok(file_path):
+            ss_show_logo(screen, widget_name, file_path)
+            try:
+                if on_loaded: on_loaded()
             except Exception:
                 pass
-
-    # -------------------------------------------------------------------------
-    # CHOICE 2 (FALLBACK): Serve from disk cache (100-byte minimum to reject corrupt files)
-    # -------------------------------------------------------------------------
-    if os.path.exists(file_path) and os.path.getsize(file_path) > 100:
-        # Validate PNG magic bytes (\x89PNG) — a 404/HTML error page saved by a
-        # previous failed download passes the size check but cannot be loaded as
-        # a pixmap.  Delete it so we fall through to a fresh download.
-        try:
-            with open(file_path, 'rb') as _f:
-                _magic = _f.read(4)
-            if _magic != b'\x89PNG':
-                os.remove(file_path)
-                if file_path in GLOBAL_PIXMAP_CACHE:
-                    del GLOBAL_PIXMAP_CACHE[file_path]
-                raise ValueError("stale cache")
-        except (IOError, ValueError):
-            pass  # fall through to download below
-        else:
-            try:
-                ptr = GLOBAL_PIXMAP_CACHE.get(file_path)
-                if not ptr and LoadPixmap:
-                    ptr = LoadPixmap(cached=True, path=file_path)
-                    if ptr: GLOBAL_PIXMAP_CACHE[file_path] = ptr
-                if ptr:
-                    if screen[widget_name].instance:
-                        screen[widget_name].instance.setPixmap(ptr)
-                        screen[widget_name].instance.setScale(1)
-                elif screen[widget_name].instance:
-                    screen[widget_name].instance.setPixmapFromFile(file_path)
-                    screen[widget_name].instance.setScale(1)
-                screen[widget_name].show()
-                if on_loaded: on_loaded()
-            except: pass
             return
+        try:
+            os.remove(file_path)
+        except Exception:
+            pass
+        GLOBAL_PIXMAP_CACHE.pop(file_path, None)
 
     # Download asynchronously
+    state = {"fallback": False}
+    alt_url = ss_logo_light_url(url)
+
     def _on_done(data):
         try:
-            if not (os.path.exists(file_path) and os.path.getsize(file_path) > 100):
-                return
-            # Validate PNG magic bytes (\x89PNG)
-            try:
-                with open(file_path, 'rb') as _f:
-                    _magic = _f.read(4)
-                if _magic != b'\x89PNG':
-                    os.remove(file_path)
-                    return
-            except:
+            if not ss_logo_file_ok(file_path):
                 try: os.remove(file_path)
-                except: pass
+                except Exception: pass
+                if alt_url:
+                    _fallback_download()    # no dark version: the normal logo
                 return
             GLOBAL_VALID_LOGO_PATHS.add(file_path)
-            ptr = None
-            if LoadPixmap:
-                ptr = LoadPixmap(cached=True, path=file_path)
-                if ptr: GLOBAL_PIXMAP_CACHE[file_path] = ptr
-            if ptr:
-                if screen[widget_name].instance:
-                    screen[widget_name].instance.setPixmap(ptr)
-                    screen[widget_name].instance.setScale(1)
-            elif screen[widget_name].instance:
-                screen[widget_name].instance.setPixmapFromFile(file_path)
-                screen[widget_name].instance.setScale(1)
-            screen[widget_name].show()
+            ss_show_logo(screen, widget_name, file_path)
             if on_loaded: on_loaded()
         except: pass
 
@@ -4435,20 +5434,29 @@ def load_logo_to_widget(screen, widget_name, url, img_id=None, on_loaded=None, k
         try: screen[widget_name].hide()
         except: pass
     def _fallback_download(err=None):
+        if state["fallback"]:
+            return
+        state["fallback"] = True
+
         def _thread_fallback():
             try:
                 import urllib.request as _urllib, ssl as _ssl
                 _ctx = _ssl.create_default_context()
                 _ctx.check_hostname = False
                 _ctx.verify_mode = _ssl.CERT_NONE
-                _req = _urllib.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
-                with _urllib.urlopen(_req, context=_ctx, timeout=8) as _resp:
-                    _data = _resp.read()
-                    if _data and len(_data) > 100:
+            except Exception:
+                return
+            for _u in [u for u in (url, alt_url) if u]:
+                try:
+                    _req = _urllib.Request(_u, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
+                    with _urllib.urlopen(_req, context=_ctx, timeout=8) as _resp:
+                        _data = _resp.read()
+                    if _data and len(_data) > 100 and ss_image_magic_ok(_data[:4]):
                         with open(file_path, 'wb') as _f: _f.write(_data)
                         reactor.callFromThread(_on_done, _data)
-            except Exception:
-                pass
+                        return
+                except Exception:
+                    pass
         _t = threading.Thread(target=_thread_fallback)
         _t.daemon = True
         _t.start()
@@ -5871,7 +6879,407 @@ def countdown_label(status):
     return (u"\u0628\u0639\u062f {} \u0633 {} \u062f" if ar else "In {}h {}m").format(h, m)
 
 
-def VNextListEntry(entry):
+def ss_theme_alpha():
+    """v7.5: the main screen's transparency setting as an Enigma2 alpha byte
+    (0 opaque ... 255 fully transparent), the same value its background uses."""
+    try:
+        v = str(getattr(global_sports_monitor, "transparency", "59") or "59")
+        if v not in ('00', '1A', '33', '4D', '59', '66', '80', '99', 'B3', 'CC', 'E6', 'FF'):
+            v = "59"
+        return int(v, 16)
+    except Exception:
+        return 0x59
+
+
+SS_BAR_SURFACES = ("181818", "111111", "331900", "38003c", "02055a", "091c3e", "091442", "28002c")
+
+
+def ss_minibar_alpha(skin, surfaces=SS_BAR_SURFACES):
+    """v7.5: the mini bars' background (bar surfaces only, not accents, score
+    boxes or flags) gets the alpha of the 'Main Screen Transparency' setting."""
+    a = "%02X" % ss_theme_alpha()
+
+    def _rep(m):
+        if m.group(2).lower() in surfaces:
+            return 'backgroundColor="#%s%s"' % (a, m.group(2))
+        return m.group(0)
+    try:
+        return re.sub(r'backgroundColor="#([0-9a-fA-F]{2})([0-9a-fA-F]{6})"', _rep, skin)
+    except Exception:
+        return skin
+
+
+def ss_bar_message(screen, on):
+    """v7.5: a mini bar's status line ("Loading...", "No Matches Found") is shown
+    centred on the whole bar: the home label spans home..away for it (over the
+    score box, in the bar's colour), and goes back for a match."""
+    try:
+        if "wc_logo" in screen:
+            return      # World Cup scoreboard style: its centre badge sits over the bar
+        inst = screen["lbl_home"].instance
+        away = screen["lbl_away"].instance
+        if inst is None or away is None:
+            return
+        st = getattr(screen, "_ss_msg_state", None)
+        if st is None:
+            p, s = inst.position(), inst.size()
+            ap, asz = away.position(), away.size()
+            y, h = p.y(), s.height()
+            try:
+                sc = screen["lbl_score"].instance
+                if sc is not None:
+                    y, h = sc.position().y(), sc.size().height()
+            except Exception:
+                pass
+            skin = getattr(screen, "skin", "") or ""
+            m = re.search(r'name="lbl_home"[^>]*?backgroundColor="#([0-9a-fA-F]{8})"', skin)
+            ha = re.search(r'name="lbl_home"[^>]*?halign="(\w+)"', skin)
+            st = screen._ss_msg_state = {
+                "home": (p.x(), p.y(), s.width(), s.height()),
+                "span": (p.x(), y, ap.x() + asz.width() - p.x(), h),
+                "bg": int(m.group(1), 16) if m else None,
+                "halign": {"left": 0, "center": 1, "right": 2}.get(ha.group(1) if ha else "right", 2),
+                "transparent": bool(re.search(r'name="lbl_home"[^>]*?transparent="1"', skin)),
+                "on": False}
+        on = bool(on)
+        if on == st["on"]:
+            return
+        x, y, w, h = st["span"] if on else st["home"]
+        inst.move(ePoint(x, y))
+        inst.resize(eSize(w, h))
+        inst.setHAlign(1 if on else st["halign"])
+        if st["bg"] is not None:
+            inst.setBackgroundColor(gRGB(st["bg"]))
+            inst.setTransparent(0 if on else (1 if st["transparent"] else 0))
+        st["on"] = on
+    except Exception:
+        pass
+
+
+# ==============================================================================
+# v7.5 MATCH CARDS - venue / news / TV icons, recent form dots
+# ==============================================================================
+SS_CARD_INFO_TAGS = {'venue': 'VENUE', 'news': 'NEWS', 'tv': 'TV'}
+SS_FORM_COLOURS = {"W": 0x00C853, "D": 0x8A929C, "L": 0xFF4545}
+_SS_CARD_ICON_PATHS = {}
+
+
+def _ss_card_icon_path(name):
+    if name not in _SS_CARD_ICON_PATHS:
+        p = None
+        try:
+            p = resolveFilename(SCOPE_PLUGINS, "Extensions/SimplySports/icons/vnext/card/" + name)
+            if not os.path.exists(p):
+                p = None
+        except Exception:
+            p = None
+        _SS_CARD_ICON_PATHS[name] = p
+    return _SS_CARD_ICON_PATHS[name]
+
+
+def ss_ink_is_light(colour):
+    """True when a text colour is light (the card under it is dark)."""
+    try:
+        c = int(colour) & 0xFFFFFF
+        return (0.299 * ((c >> 16) & 255) + 0.587 * ((c >> 8) & 255) + 0.114 * (c & 255)) >= 110
+    except Exception:
+        return True
+
+
+def ss_card_info_icon(kind, light=True):
+    """Small venue / news / TV icon for a match card, or None (no file)."""
+    if kind not in SS_CARD_INFO_TAGS:
+        return None
+    p = _ss_card_icon_path("info_%s_%s.png" % (kind, "l" if light else "d"))
+    return get_scaled_pixmap(p, sy(16), sy(16)) if p else None
+
+
+def ss_form_string(comps, side):
+    """A team's recent form from the ESPN feed ('WWDLW', up to 5 results) or ''."""
+    try:
+        for i, c in enumerate(comps or []):
+            ha = c.get('homeAway')
+            if ha == side or (not ha and i == (0 if side == 'home' else 1)):
+                return re.sub(r"[^WDL]", "", str(c.get('form') or '').upper())[:5]
+    except Exception:
+        pass
+    return ""
+
+
+def ss_form_dots(res, anchor_x, y, form, align):
+    """Up to five W/D/L dots, ending at anchor_x (align 'right') or starting there."""
+    form = re.sub(r"[^WDL]", "", str(form or "").upper())[:5]
+    if not form:
+        return
+    d = sy(10)
+    gap = sx(5)
+    total = len(form) * d + (len(form) - 1) * gap
+    x = anchor_x - total if align == 'right' else anchor_x
+    for ch in form:
+        p = _ss_card_icon_path("form_%s.png" % ch.lower())
+        pix = get_scaled_pixmap(p, d, d) if p else None
+        if pix:
+            res.append((eListboxPythonMultiContent.TYPE_PIXMAP_ALPHABLEND, x, y, d, d, pix))
+        else:
+            c = SS_FORM_COLOURS[ch]
+            res.append((eListboxPythonMultiContent.TYPE_TEXT, x, y, d, d, 0, RT_HALIGN_CENTER, "", c, c, c, c))
+        x += d + gap
+
+
+def ss_split_card_facts(km_raw, take_tv=True):
+    """(rows for the card's left column, TV channel text). With take_tv the 'tv'
+    row and the lines it wrapped onto are taken out for the right column."""
+    if isinstance(km_raw, (list, tuple)):
+        items = list(km_raw)
+    else:
+        items = [('evt', '', l.strip()) for l in str(km_raw or "").split("\n") if l.strip()]
+    if not take_tv:
+        return items, u""
+    out, tv, in_tv = [], [], False
+    for it in items:
+        kind = it[0] if isinstance(it, (list, tuple)) and len(it) >= 3 else None
+        if kind == 'tv' or (in_tv and kind == 'cont'):
+            in_tv = True
+            tv.append(u"%s" % (it[2],))
+            continue
+        in_tv = False
+        out.append(it)
+    text = u" ".join(t.strip() for t in tv if t and t.strip())
+    if text.startswith(u"Live on "):
+        text = text[8:]
+    return out, text.strip()
+
+
+def ss_short_channels(text, max_chars=16):
+    """'ESPN Deportes, ESPN+' -> the channels that fit, else the first one shortened."""
+    names = [n.strip() for n in (text or u"").split(u",") if n.strip()]
+    if not names:
+        return u""
+    out = names[0]
+    for n in names[1:]:
+        if len(out) + 2 + len(n) > max_chars:
+            break
+        out += u", " + n
+    if len(out) > max_chars:
+        out = out[:max_chars - 1].rstrip() + u"\u2026"
+    return out
+
+
+# ==============================================================================
+# v7.5 MATCH HIGHLIGHTER - when the focus moves to another match, a soft glare
+# sweeps across the card from left to right, or the card flashes twice
+# (Settings > Match Highlighter: Glare / Flash / Off).
+# The effect is one extra picture cell on the focused row, redrawn with the
+# list's updateEntry(): nothing else in the list changes, the list never waits
+# for it, and a key press, refresh or rebuild stops it at once. Its pictures are
+# made once per card size (plain RGBA PNG, zlib only) in /tmp.
+# ==============================================================================
+SS_HL_MODES = ("glare", "flash", "off")
+SS_HL_FX_DIR = "/tmp/simplysports/fx"
+_SS_HL_PIX = {}
+
+for _k, _v in {
+    "Match Highlighter: ":           {"ar": u"\u0625\u0628\u0631\u0627\u0632 \u0627\u0644\u0645\u0628\u0627\u0631\u0627\u0629 \u0627\u0644\u0645\u062d\u062f\u062f\u0629: "},
+    "Select Match Highlighter":      {"ar": u"\u0627\u062e\u062a\u064a\u0627\u0631 \u0646\u0645\u0637 \u0625\u0628\u0631\u0627\u0632 \u0627\u0644\u0645\u0628\u0627\u0631\u0627\u0629"},
+    "Glare (sweeps left to right)":  {"ar": u"\u0644\u0645\u0639\u0627\u0646 (\u064a\u0645\u0631 \u0645\u0646 \u0627\u0644\u064a\u0633\u0627\u0631 \u0625\u0644\u0649 \u0627\u0644\u064a\u0645\u064a\u0646)"},
+    "Flash (two quick flashes)":     {"ar": u"\u0648\u0645\u064a\u0636 (\u0648\u0645\u0636\u062a\u0627\u0646 \u0633\u0631\u064a\u0639\u062a\u0627\u0646)"},
+    "Off (no effect)":               {"ar": u"\u0625\u064a\u0642\u0627\u0641 (\u0628\u062f\u0648\u0646 \u062a\u0623\u062b\u064a\u0631)"},
+    "Glare":                         {"ar": u"\u0644\u0645\u0639\u0627\u0646"},
+    "Flash":                         {"ar": u"\u0648\u0645\u064a\u0636"},
+    "Off":                           {"ar": u"\u0625\u064a\u0642\u0627\u0641"},
+}.items():
+    TRANSLATIONS.setdefault(_k, _v)
+
+
+def ss_hl_mode():
+    """The Match Highlighter setting: 'glare', 'flash' or 'off'."""
+    m = getattr(global_sports_monitor, "highlighter_mode", "glare")
+    return m if m in SS_HL_MODES else "glare"
+
+
+def ss_hl_label(mode=None):
+    return _t({"glare": "Glare", "flash": "Flash", "off": "Off"}.get(mode or ss_hl_mode(), "Glare"))
+
+
+def _ss_png_rgba(path, w, h, rows):
+    """Write an RGBA PNG; rows = h byte strings of 4 * w bytes."""
+    import struct
+    import zlib
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(png)
+    os.rename(tmp, path)
+
+
+def _ss_rgba_row(w, alpha, rgb=(255, 255, 255)):
+    row = bytearray(4 * w)
+    row[0::4] = bytes(bytearray([rgb[0]])) * w
+    row[1::4] = bytes(bytearray([rgb[1]])) * w
+    row[2::4] = bytes(bytearray([rgb[2]])) * w
+    row[3::4] = alpha
+    return row
+
+
+def _ss_glare_rows(w, h, level):
+    """A soft streak of light leaning to the right: a narrow bright core in a wide halo."""
+    core, halo = 0.44 * level, 0.22 * level
+    sc = max(2.0, w * 0.06)
+    sh = max(5.0, w * 0.17)
+    lean = 0.42
+    prof = bytearray(2 * w + 1)        # one alpha profile; every row is a slice of it
+    for i in range(2 * w + 1):
+        d = float(i - w)
+        a = core * math.exp(-(d / sc) ** 2) + halo * math.exp(-(d / sh) ** 2)
+        prof[i] = max(0, min(255, int(round(255 * a))))
+    rows = []
+    for y in range(h):
+        s = w - int(round(w // 2 + (h / 2.0 - y) * lean))
+        rows.append(_ss_rgba_row(w, bytes(prof[s:s + w]), (236, 248, 255)))
+    return rows
+
+
+def _ss_flash_rows(w, h, level, corners=None):
+    """An even white veil; corners = (rx, ry) rounds the top-right and bottom-left
+    corners the way a Club Kit card is drawn."""
+    a = max(0, min(255, int(round(255 * level))))
+    full = _ss_rgba_row(w, bytes(bytearray([a])) * w, (226, 243, 255))
+    if not corners:
+        return [full] * h
+    rx, ry = corners
+    rows = []
+    for y in range(h):
+        inset, right = 0, True
+        if y < ry:
+            q = (ry - y - 0.5) / float(ry)
+            inset = int(round(rx * (1.0 - math.sqrt(max(0.0, 1.0 - q * q)))))
+        elif y >= h - ry:
+            q = (y - (h - ry) + 0.5) / float(ry)
+            inset = int(round(rx * (1.0 - math.sqrt(max(0.0, 1.0 - q * q)))))
+            right = False
+        inset = min(inset, w)
+        if inset <= 0:
+            rows.append(full)
+            continue
+        alpha = bytearray(bytes(bytearray([a])) * w)
+        if right:
+            alpha[w - inset:] = bytes(bytearray(inset))
+        else:
+            alpha[:inset] = bytes(bytearray(inset))
+        rows.append(_ss_rgba_row(w, bytes(alpha), (226, 243, 255)))
+    return rows
+
+
+def ss_hl_pixmap(kind, w, h, level, corners=None):
+    """The highlighter picture ('glare' or 'flash') at w x h real pixels."""
+    key = (kind, w, h, int(round(level * 100)), corners)
+    if key in _SS_HL_PIX:
+        return _SS_HL_PIX[key]
+    pix = None
+    try:
+        if w > 0 and h > 0:
+            if not os.path.isdir(SS_HL_FX_DIR):
+                os.makedirs(SS_HL_FX_DIR)
+            path = os.path.join(SS_HL_FX_DIR, "v2_%s_%dx%d_%d%s.png" % (
+                kind, w, h, key[3], ("_r%dx%d" % corners) if corners else ""))
+            if not os.path.exists(path):
+                if kind == "glare":
+                    rows = _ss_glare_rows(w, h, level)
+                else:
+                    rows = _ss_flash_rows(w, h, level, corners)
+                _ss_png_rgba(path, w, h, rows)
+            pix = LoadPixmap(path=path, cached=False)
+    except Exception as e:
+        log_dbg("highlighter: %s %dx%d: %s" % (kind, w, h, e))
+        pix = None
+    if len(_SS_HL_PIX) > 24:
+        _SS_HL_PIX.clear()
+    _SS_HL_PIX[key] = pix
+    return pix
+
+
+def ss_hl_rect(entry, ucl=False, list_w=0):
+    """(x, y, w, h, corners) of the focused card inside a main-list row (inside its
+    border, real pixels), or None for rows without a card."""
+    try:
+        status = entry[0]
+    except Exception:
+        return None
+    if ucl:
+        if status in ("INFO", "LEAGUE_HEADER"):
+            return None
+        return (0, 0, list_w or SCREEN_WIDTH, sy(90), None)
+    if status == "INFO":
+        return None
+    kit = False
+    try:
+        kit = bool(get_club_palette()["is_club"])
+    except Exception:
+        pass
+    gx = sx(48) if kit else sx(22)
+    gy = sy(8) if kit else sy(3)
+    H = sy(136)
+    W = SCREEN_WIDTH - 2 * gx
+    if status == "LEAGUE_HEADER":
+        sh = sy(56)
+        x, y, w, h = gx, H - sh - sy(2), W, sh
+        bw = sx(2) if kit else 1
+    elif status == "NAV_SPLIT":
+        gap = sx(18)
+        half = (SCREEN_WIDTH - 2 * gx - gap) // 2
+        x = gx if (len(entry) > 5 and entry[5] == "fans") else gx + half + gap
+        y, w, h = gy, half, H - 2 * gy
+        bw = sx(3) if kit else 2
+    elif status == "NAV_CARD":
+        x, y, w, h = gx, gy, W, H - 2 * gy
+        bw = sx(3) if kit else 2
+    else:
+        x, y, w, h = gx, gy, W, H - 2 * gy
+        bw = sx(4) if kit else 4
+    corners = (max(1, sx(15) - bw), max(1, sy(18) - bw)) if kit else None
+    return (x + bw, y + bw, w - 2 * bw, h - 2 * bw, corners)
+
+
+def ss_hl_frames(mode, rect):
+    """[(cell or None, ms), ...] - one run of the effect over rect."""
+    x, y, w, h, corners = rect
+    if w < 20 or h < 8:
+        return []
+    T = eListboxPythonMultiContent.TYPE_PIXMAP_ALPHABLEND
+    if mode == "flash":
+        hi = ss_hl_pixmap("flash", w, h, 0.28, corners)
+        lo = ss_hl_pixmap("flash", w, h, 0.12, corners)
+        if not hi or not lo:
+            return []
+        seq = ((hi, 55), (lo, 55), (None, 75), (hi, 55), (lo, 55))
+        return [((T, x, y, w, h, p) if p is not None else None, ms) for p, ms in seq]
+    if mode != "glare":
+        return []
+    bw = min(w // 2, max(sx(150), int(h * 2.1)))
+    rx = corners[0] if corners else 0
+    x0, x1 = x + rx, x + w - rx - bw
+    if x1 <= x0:
+        return []
+    pix = [ss_hl_pixmap("glare", bw, h, lv) for lv in (0.45, 0.75, 1.0)]
+    if not all(pix):
+        return []
+    n = 14
+    out = []
+    for i in range(n):
+        t = i / float(n - 1)
+        e = t * t * (3.0 - 2.0 * t)            # smooth start and stop
+        p = pix[min(i, n - 1 - i, 2)]          # fades in and out at the card's ends
+        out.append(((T, int(x0 + (x1 - x0) * e), y, bw, h, p), 24))
+    return out
+
+
+def VNextListEntry(entry, alpha=0):
     """SimplySports vNext match card renderer (modern TV sports broadcast style).
     Drop-in replacement for SportListEntry: same entry tuple contract, new visuals -
     rounded elevated cards, colour-coded status/time badges, live pulse dot,
@@ -5958,6 +7366,21 @@ def VNextListEntry(entry):
         c_sel    = ink_s["text"]
         box_n    = _pal["score_box_int"]
         box_s    = _pal["score_box_sel_int"]
+        # v7.5: on the main screen (alpha = ss_theme_alpha()) the list follows the
+        # theme transparency like its background, header and footer (it was always
+        # opaque); the focused card keeps half of it so the selection stays clear.
+        # Club kits stay opaque (their artwork has no transparency).
+        vn_strip, vn_strip_sel = 0x142030, 0x1A2E44
+        if alpha and not is_kit:
+            _a = (alpha & 0xFF) << 24
+            _sa = ((alpha & 0xFF) // 2) << 24
+            vn_bg_deep |= _a
+            vn_card |= _a
+            vn_card_live |= _a
+            vn_strip |= _a
+            vn_card_sel |= _sa
+            vn_card_live_sel |= _sa
+            vn_strip_sel |= _sa
         GUTTER_X = sx(48) if is_kit else sx(22)
         GAP_Y    = sy(8) if is_kit else sy(3)
         _sel_map = {}
@@ -6156,7 +7579,7 @@ def VNextListEntry(entry):
                 _kit_edge(res, strip_x + sx(6), strip_y + sy(10), strip_h - sy(20))
                 cur_x = strip_x + sx(10) + sx(4) * len(_pal["kit_edge"]) + sx(12)
             else:
-                draw_card(res, strip_x, strip_y, strip_w, strip_h, 10, 0x142030, 0x1A2E44, vn_border, vn_accent2, border_w=1)
+                draw_card(res, strip_x, strip_y, strip_w, strip_h, 10, vn_strip, vn_strip_sel, vn_border, vn_accent2, border_w=1)
                 # Left accent vertical indicator bar
                 res.append((eListboxPythonMultiContent.TYPE_TEXT, strip_x + sx(3), strip_y + sy(6), sx(5), strip_h - sy(12), 0, RT_HALIGN_CENTER, "", vn_accent, vn_accent2, vn_accent, vn_accent2))
                 cur_x = strip_x + sx(18)
@@ -6245,20 +7668,21 @@ def VNextListEntry(entry):
             for i, nm in enumerate(fz_names):
                 col = ink["accent"] if i == 0 else c_dim
                 res.append((eListboxPythonMultiContent.TYPE_TEXT, col_x, ny + i * line_h, col_w, line_h, 3, RT_HALIGN_LEFT | RT_VALIGN_CENTER, nm, col, _sel(col)))
-        if km_raw and is_today and not fz:
+        km_items, tv_text = [], u""
+        if km_raw and not fz:
+            # v7.5: shown on every day (it was today only); the TV channel moves under
+            # the time/status badges when the card has room for it there
+            km_items, tv_text = ss_split_card_facts(
+                km_raw, take_tv=(sy(14) + sy(36) + sy(8) + sy(36) + sy(5) + sy(22) <= card_h - sy(4)))
+        ink_light = ss_ink_is_light(c_dim)
+        if km_items:
             km_x = card_x + sx(14)
             km_w = sx(245)
-            km_y = card_y + sy(8)
-            km_h = card_h - sy(16)
 
             sep_x = card_x + sx(268)
             res.append((eListboxPythonMultiContent.TYPE_TEXT, sep_x, card_y + sy(10), sx(2), card_h - sy(20), 0, RT_HALIGN_CENTER, "", (vn_border if is_kit else 0x2A3545), (_pal["border_sel_int"] if is_kit else vn_accent), (vn_border if is_kit else 0x2A3545), (_pal["border_sel_int"] if is_kit else vn_accent)))
 
-            if isinstance(km_raw, (list, tuple)):
-                items = list(km_raw)
-            else:
-                items = [('evt', '', l.strip()) for l in str(km_raw).split("\n") if l.strip()]
-
+            items = km_items
             if len(items) > 5:
                 shift = int(time.time() // 3) % len(items)
                 visible_items = items[shift:] + items[:shift]
@@ -6266,6 +7690,13 @@ def VNextListEntry(entry):
             else:
                 visible_items = items[:5]
 
+            # v7.5: the lines sit in the middle of the card; venue / news / TV lines
+            # get a small icon instead of a [VENUE] / [NEWS] / [TV] tag
+            row_h = sy(22)
+            pitch = sy(23)
+            km_y = card_y + max(sy(4), (card_h - (pitch * (len(visible_items) - 1) + row_h)) // 2)
+            ico = sy(16)
+            indent = 0
             for i, item in enumerate(visible_items):
                 side = 'home'
                 if isinstance(item, (list, tuple)) and len(item) >= 4:
@@ -6275,8 +7706,7 @@ def VNextListEntry(entry):
                 else:
                     itype, clock_str, desc_str = 'evt', '', str(item)
 
-                row_y = km_y + i * sy(23)
-                row_h = sy(22)
+                row_y = km_y + i * pitch
 
                 pix = get_event_pixmap(itype)
                 if side == 'away':
@@ -6292,20 +7722,23 @@ def VNextListEntry(entry):
                 else:
                     if pix:
                         res.append((eListboxPythonMultiContent.TYPE_PIXMAP_ALPHATEST, km_x, row_y + sy(3), sx(15), sy(15), pix))
-                        text_x = km_x + sx(19)
-                        text_w = km_w - sx(19)
+                        indent = sx(19)
                         txt_val = u"{}' {}".format(clock_str, desc_str).strip() if clock_str else desc_str
                     else:
-                        text_x = km_x
-                        text_w = km_w
-                        if itype == 'news':
-                            txt_val = u"[NEWS] {}".format(desc_str)
-                        elif itype == 'tv':
-                            txt_val = u"[TV] {}".format(desc_str)
-                        elif itype == 'venue':
-                            txt_val = u"[VENUE] {}".format(desc_str)
+                        info = ss_card_info_icon(itype, ink_light)
+                        if info:
+                            res.append((eListboxPythonMultiContent.TYPE_PIXMAP_ALPHABLEND, km_x, row_y + (row_h - ico) // 2, ico, ico, info))
+                            indent = ico + sx(7)
+                            txt_val = desc_str
+                        elif itype in SS_CARD_INFO_TAGS:      # icon file missing: the old tag
+                            indent = 0
+                            txt_val = u"[{}] {}".format(SS_CARD_INFO_TAGS[itype], desc_str)
                         else:
+                            if itype != 'cont':                # a wrapped line keeps its indent
+                                indent = 0
                             txt_val = u"{}' {}".format(clock_str, desc_str).strip() if clock_str else desc_str
+                    text_x = km_x + indent
+                    text_w = km_w - indent
 
                     res.append((eListboxPythonMultiContent.TYPE_TEXT, text_x, row_y, text_w, row_h, 3, RT_HALIGN_LEFT | RT_VALIGN_CENTER, txt_val, c_dim, _sel(c_dim)))
 
@@ -6369,7 +7802,7 @@ def VNextListEntry(entry):
 
         # Center block: home logo, league logo, score / kickoff time, away logo
         home_name_right = HOME_LOGO_X - sx(12)
-        if (is_today and km_raw) or fz:
+        if km_items or fz:
             home_name_left = card_x + sx(275)
         else:
             home_name_left = card_x + sx(30)
@@ -6495,6 +7928,13 @@ def VNextListEntry(entry):
                 res.append((eListboxPythonMultiContent.TYPE_TEXT, home_name_right - pred_w - sx(54) - sx(110), pred_y + sy(2), sx(108), sy(22), 3, RT_HALIGN_RIGHT | RT_VALIGN_CENTER, label_text, ink["muted"], _sel(ink["muted"])))
             else:
                 res.append((eListboxPythonMultiContent.TYPE_TEXT, center_cx - sx(60), pred_y + sy(2), sx(120), sy(22), 3, RT_HALIGN_CENTER | RT_VALIGN_CENTER, label_text, ink["muted"], _sel(ink["muted"])))
+
+        # v7.5: the teams' recent form (W/D/L dots) under their names / win bars
+        if not fz and status != "LIVE" and (h_form or a_form):
+            form_y = card_y + LOGO_SIZE + sy(23)
+            if form_y + sy(10) <= card_y + card_h - sy(6):
+                ss_form_dots(res, home_name_right, form_y, h_form, 'right')
+                ss_form_dots(res, away_name_left, form_y, a_form, 'left')
 
         # --- Live possession bar (thin, directly under the score box) ---
         if status == "LIVE" and (h_poss > 0 or a_poss > 0) and not fz:
@@ -6663,6 +8103,18 @@ def VNextListEntry(entry):
             text_x = badge_x + sx(28)
 
         res.append((eListboxPythonMultiContent.TYPE_TEXT, text_x, badge_y, badge_x + badge_w - text_x, badge_h, 3, RT_HALIGN_CENTER | RT_VALIGN_CENTER, _t(label_status), fg_status, fg_status_s))
+
+        # v7.5: the TV channel under the time/status badges (it was a [TV] line on the left)
+        if tv_text:
+            tv_y = badge_y + badge_h + sy(5)
+            tv_h = sy(22)
+            ico = sy(16)
+            tx = time_x + sx(8)
+            tv_icon = ss_card_info_icon('tv', ink_light)
+            if tv_icon:
+                res.append((eListboxPythonMultiContent.TYPE_PIXMAP_ALPHABLEND, tx, tv_y + (tv_h - ico) // 2, ico, ico, tv_icon))
+                tx += ico + sx(6)
+            res.append((eListboxPythonMultiContent.TYPE_TEXT, tx, tv_y, card_x + card_w - sx(10) - tx, tv_h, 3, RT_HALIGN_LEFT | RT_VALIGN_CENTER, ss_short_channels(tv_text), c_dim, _sel(c_dim)))
 
         return res
     except Exception:
@@ -8005,6 +9457,7 @@ class SportsMonitor:
         self.transparency = "59"
         self.main_bg_color = "default"
         self.arena_view_preference = "heading_only"
+        self.highlighter_mode = "glare"   # v7.5 Match Highlighter: glare / flash / off
 
         self.logo_path_cache = {}
         self.missing_logo_cache = set()
@@ -8037,6 +9490,11 @@ class SportsMonitor:
         self.ai_provider = "gemini"
         self.ai_language = "English"
         self.ai_frequency = 30  # minutes
+        # v7.5: several API keys (ai_api_key = the first), event switches, scope, daily limit
+        self.ai_api_keys = []
+        self.ai_events = dict(AI_EVENT_DEFAULTS)
+        self.ai_fav_only = False
+        self.ai_daily_limit = 0
         self.wp_commentary_interval = 4  # minutes — Watch Party AI commentary interval
         self.ai_timer = eTimer()
         safe_connect(self.ai_timer, self._ai_timer_fired)
@@ -8165,9 +9623,44 @@ class SportsMonitor:
         self.ai_timer.start(interval_ms, False)   # False = repeating
         log_dbg("[AI Mode] Timer started: every {} min".format(self.ai_frequency))
 
+    def _ai_set_keys(self, keys):
+        """v7.5: store the API key list; the first key stays in ai_api_key, which every
+        'is a key set?' check uses."""
+        clean = []
+        for k in keys or []:
+            k = (k or "").strip()
+            if k and k not in clean:
+                clean.append(k)
+        self.ai_api_keys = clean
+        self.ai_api_key = clean[0] if clean else ""
+
+    def _ai_is_fav_match(self, match_id):
+        """True when a favourite team plays (or no favourites are set at all)."""
+        fav_ids = set(str(f.get("team_id", "")) for f in (self.favorite_teams or []) if f.get("team_id"))
+        if not fav_ids:
+            return True
+        snap = self.match_snapshots.get(str(match_id), {}) or {}
+        return str(snap.get('h_team_id', '')) in fav_ids or str(snap.get('a_team_id', '')) in fav_ids
+
+    def _ai_allowed(self, kind, match_id=None):
+        """v7.5: should an automatic AI line of this kind be sent? Checks the event
+        switches, the favourite-teams scope and the daily limit ('Test AI Now' skips it)."""
+        if not (getattr(self, 'ai_events', None) or AI_EVENT_DEFAULTS).get(kind, True):
+            return False
+        if (match_id is not None and kind in ("goal", "start", "end")
+                and getattr(self, 'ai_fav_only', False) and not self._ai_is_fav_match(match_id)):
+            return False
+        cap = int(getattr(self, 'ai_daily_limit', 0) or 0)
+        if cap and AI_QUOTA.calls_today() >= cap:
+            log_dbg("[AI Mode] daily limit {} reached - {} line skipped".format(cap, kind))
+            return False
+        return True
+
     def _ai_timer_fired(self):
         """Called by the AI timer. Builds prompt and fires API call."""
         if not self.ai_enabled or not self.ai_api_key or self.in_standby:
+            return
+        if not self._ai_allowed("news"):
             return
         # Rate-limit guard
         now = int(time.time())
@@ -8379,6 +9872,9 @@ class SportsMonitor:
         if not self.ai_enabled or not self.ai_api_key:
             return
 
+        if not self._ai_allowed("goal", match_id):
+            return
+
         now = int(time.time())
         cooldown_attr = "_ai_goal_ts_" + str(match_id)
         if now - getattr(self, cooldown_attr, 0) < 90:
@@ -8405,6 +9901,9 @@ class SportsMonitor:
         score_fmt  : compact score string e.g. '2-1'
         """
         if not self.ai_enabled or not self.ai_api_key:
+            return
+
+        if not self._ai_allowed(event_type, match_id):
             return
 
         # 5-minute cooldown prevents double-firing if evaluate_goals runs twice
@@ -8438,6 +9937,8 @@ class SportsMonitor:
                     _league_slug = data.get("league_slug")
                     if _league_slug and _league_slug in SLUG_TO_IDX:
                         self.current_league_index = SLUG_TO_IDX[_league_slug]
+                    elif _league_slug:
+                        self.current_league_index = 0   # v7.5: that league is no longer listed
                     else:
                         self.current_league_index = int(data.get("league_index", 0))
                     self.filter_mode = int(data.get("filter_mode", 0))
@@ -8485,6 +9986,14 @@ class SportsMonitor:
                     self.ai_language  = ai_cfg.get("language", "English")
                     self.ai_frequency = int(ai_cfg.get("frequency_min", 30))
                     self.wp_commentary_interval = int(ai_cfg.get("wp_commentary_interval", 4))
+                    # v7.5: several API keys, event switches, scope, daily limit
+                    _keys = ai_cfg.get("api_keys") or ([self.ai_api_key] if self.ai_api_key else [])
+                    self._ai_set_keys(_keys)
+                    self.ai_events = dict(AI_EVENT_DEFAULTS)
+                    self.ai_events.update(dict((k, bool(v)) for k, v in (ai_cfg.get("events") or {}).items()
+                                               if k in AI_EVENT_DEFAULTS))
+                    self.ai_fav_only = bool(ai_cfg.get("favourites_only", False))
+                    self.ai_daily_limit = int(ai_cfg.get("daily_limit", 0) or 0)
 
                     # Favorite teams
                     self.favorite_teams = data.get("favorite_teams", [])
@@ -8494,6 +10003,11 @@ class SportsMonitor:
 
                     # Notification Toast Animation
                     self.toast_animation = bool(data.get("toast_animation", True))
+
+                    # v7.5 Match Highlighter
+                    self.highlighter_mode = str(data.get("highlighter_mode", "glare"))
+                    if self.highlighter_mode not in ("glare", "flash", "off"):
+                        self.highlighter_mode = "glare"
 
                     # Arena View Preference
                     self.arena_view_preference = data.get("arena_view_preference", "heading_only")
@@ -8514,6 +10028,8 @@ class SportsMonitor:
                     _k8_slug = data.get("key8_league_slug")
                     if _k8_slug and _k8_slug in SLUG_TO_IDX:
                         self.key8_league_index = SLUG_TO_IDX[_k8_slug]
+                    elif _k8_slug:
+                        self.key8_league_index = -1     # v7.5: that league is no longer listed
                     elif "key8_league_index" in data:
                         self.key8_league_index = int(data.get("key8_league_index", -1))
                     else:
@@ -8548,11 +10064,14 @@ class SportsMonitor:
     def defaults(self):
         self.filter_mode = 2; self.theme_mode = "default"; self.transparency = "59"
         self.main_bg_color = "default"
+        self.highlighter_mode = "glare"
         self.discovery_mode = 0; self.reminders = []; self.menu_section = "all"
         self.show_in_menu = True; self.minibar_color_mode = "default"; self.minibar_1_style = "default"
         self.voter_name = "Anonymous"
         self.ai_enabled = False; self.ai_api_key = ""; self.ai_provider = "gemini"
         self.ai_language = "English"; self.ai_frequency = 30; self.wp_commentary_interval = 4
+        self.ai_api_keys = []; self.ai_events = dict(AI_EVENT_DEFAULTS); self.ai_fav_only = False
+        self.ai_daily_limit = 0
         self.install_registered = False
         self.setup_done = True
         self.favorite_teams = []
@@ -8607,6 +10126,7 @@ class SportsMonitor:
             "filter_mode": self.filter_mode,
             "theme_mode": self.theme_mode, "transparency": self.transparency,
             "main_bg_color": getattr(self, "main_bg_color", "default"),
+            "highlighter_mode": getattr(self, "highlighter_mode", "glare"),
             "discovery_mode": self.discovery_mode, "active": self.active,
             "custom_indices": self.custom_league_indices,
             "custom_league_slugs": [IDX_TO_SLUG[i] for i in self.custom_league_indices if i in IDX_TO_SLUG],
@@ -8629,7 +10149,11 @@ class SportsMonitor:
                 "provider": self.ai_provider,
                 "language": self.ai_language,
                 "frequency_min": self.ai_frequency,
-                "wp_commentary_interval": self.wp_commentary_interval
+                "wp_commentary_interval": self.wp_commentary_interval,
+                "api_keys": list(getattr(self, "ai_api_keys", []) or []),
+                "events": dict(getattr(self, "ai_events", None) or AI_EVENT_DEFAULTS),
+                "favourites_only": bool(getattr(self, "ai_fav_only", False)),
+                "daily_limit": int(getattr(self, "ai_daily_limit", 0) or 0)
             },
             "favorite_teams": self.favorite_teams[:10],  # enforce max 10
             "goal_sound_file": self.goal_sound_file,
@@ -8797,6 +10321,19 @@ class SportsMonitor:
                 if not m:
                     return
                 sport, league = m.group(1), m.group(2)
+                # v7.5: Iraqi leagues - no ESPN odds; the league-table estimate only
+                if league.startswith('isl.'):
+                    h_tid, a_tid = self._fixture_team_ids(match_id)
+                    est = poisson_match_model(self._standings_table(league), h_tid, a_tid)
+                    if est:
+                        self.predictor_cache[match_id] = {
+                            'h_pct': est['h_pct'], 'a_pct': est['a_pct'], 'source': 'model',
+                            'fetched_at': time.time(), 'd_pct': est['d_pct'],
+                            'score': est['score'], 'score_pct': est['score_pct']}
+                    else:
+                        self.predictor_cache[match_id] = {'h_pct': 0.0, 'a_pct': 0.0, 'source': 'none',
+                                                          'fetched_at': time.time()}
+                    return
                 url = "https://site.api.espn.com/apis/site/v2/sports/{}/{}/summary?event={}".format(sport, league, event_id)
                 try:
                     req = Request(url, headers={'User-Agent': 'Mozilla/5.0'})
@@ -8923,6 +10460,16 @@ class SportsMonitor:
             if ent and time.time() - ent[0] < self.STANDINGS_TTL_S:
                 return ent[1]
             table = {}
+            if str(league).startswith('isl.'):
+                # v7.5: Iraqi leagues - the official site's table
+                try:
+                    if _isl is not None:
+                        for r in _isl.standings(league):
+                            table[r['team_id']] = (int(r['p']), int(r['gf']), int(r['ga']))
+                except Exception as e:
+                    log_dbg("[Model] Iraqi table for {} unavailable: {}".format(league, e))
+                self._standings_cache[league] = (time.time(), table)
+                return table
             url = "https://site.api.espn.com/apis/v2/sports/soccer/{}/standings".format(league)
             try:
                 req = Request(url, headers={'User-Agent': 'Mozilla/5.0'})
@@ -9290,6 +10837,10 @@ class SportsMonitor:
                 continue
             # 2. Otherwise ask ESPN, but only once the game can be over
             if not self._referee_due(eid, bet, time.time()):
+                continue
+            # v7.5: Iraqi league matches are not on ESPN - result from the official site
+            if str(eid).startswith("isl") and _isl is not None:
+                self._resolve_isl_bet(eid, bet)
                 continue
 
             url = "https://site.api.espn.com/apis/site/v2/sports/{}/{}/summary?event={}".format(sport, league, eid)
@@ -9662,7 +11213,7 @@ class SportsMonitor:
         Tennis, MMA, and Racing URLs are passed through unchanged because ESPN's API
         for those sports returns 0 events when the dates parameter is appended.
         """
-        if url.startswith('euroleague://') or url.startswith('epl://'):
+        if url.startswith('euroleague://') or url.startswith('epl://') or url.startswith('isl://'):
             return url
 
         # Tennis, MMA/Boxing, and Racing APIs break with ?dates= parameter — skip them
@@ -9755,7 +11306,7 @@ class SportsMonitor:
         date, or None when the request has no 'dates=' or no bridging is needed."""
         try:
             m = re.search(r'[?&]dates=(\d{8})(?:&|$)', fetch_url)
-            if not m or url.startswith(('euroleague://', 'epl://')):
+            if not m or url.startswith(('euroleague://', 'epl://', 'isl://')):
                 return None
             target = datetime.datetime.strptime(m.group(1), '%Y%m%d').date()
             adj_days = self._adjacent_espn_dates(target)
@@ -9937,6 +11488,14 @@ class SportsMonitor:
             sentinel = "epl://api"
             if sentinel not in self.active_requests:
                 self._fetch_epl_data(name)
+            else:
+                self.batch_remaining -= 1
+            return
+
+        # v7.5: Iraqi leagues - official site through isl_league.py
+        if url.startswith("isl://"):
+            if url not in self.active_requests:
+                self._fetch_isl_data(name, url)
             else:
                 self.batch_remaining -= 1
             return
@@ -10471,6 +12030,15 @@ class SportsMonitor:
                 tid = str(fav.get("team_id", ""))
                 if not league or not tid:
                     continue
+                if league.startswith("isl."):
+                    # v7.5: Iraqi leagues - this and the next matchday from the official site
+                    try:
+                        if _isl is not None:
+                            evs = _isl.team_fixtures(league, tid, "ar" if PLUGIN_LANGUAGE == "ar" else "en")
+                            fixtures.update(self._parse_team_schedule({"events": evs}, fav) or {})
+                    except Exception as e:
+                        log_dbg("[FavNotif] Iraqi league fixtures for {} failed: {}".format(tid, e))
+                    continue
                 base = "https://site.api.espn.com/apis/site/v2/sports/{}/{}/teams/{}/schedule".format(sport, league, tid)
                 for url in (base + "?fixture=true", base):
                     try:
@@ -10608,7 +12176,7 @@ class SportsMonitor:
     # ---- Line-ups announced (favourite teams) -------------------------------
     def _summary_url_for_fixture(self, fx):
         lu = fx.get('league_url') or ''
-        if lu.startswith(('epl://', 'euroleague://')):
+        if lu.startswith(('epl://', 'euroleague://', 'isl://')) or str(fx.get('league') or '').startswith('isl.'):
             return None
         m = re.search(r'/sports/([^/]+)/([^/]+)/scoreboard', lu)
         if m:
@@ -10935,6 +12503,11 @@ class SportsMonitor:
                     if sentinel not in self.active_requests:
                         self.cancel_active_requests()
                         self._fetch_epl_data(name)
+                # v7.5: Iraqi leagues - official site through isl_league.py
+                elif url.startswith("isl://"):
+                    if url not in self.active_requests:
+                        self.cancel_active_requests()
+                        self._fetch_isl_data(name, url)
                 elif url not in self.active_requests:
                     self.cancel_active_requests()
                     fetch_url = self._build_dated_url(url)
@@ -11341,6 +12914,8 @@ class SportsMonitor:
                 if eid in self._dead_summary_eids:
                     continue
                 league_url = ev.get('league_url', '')
+                if league_url.startswith('isl://'):
+                    continue    # v7.5: Iraqi leagues - live data comes with the league fetch
 
                 # Determine sport from league_url or monitor
                 sport = ''
@@ -12484,6 +14059,89 @@ class SportsMonitor:
             self.active_requests.discard(sentinel)
             self.parse_single_json(fake_body, league_name, self.EPL_SENTINEL)
 
+    # ---- v7.5: Iraqi leagues (official site via isl_league.py) -----------------
+    def _fetch_isl_data(self, league_name, url):
+        """Iraq Stars League / Iraqi Premier Division in a worker thread, delivered
+        like the EPL data: an ESPN-shaped body for the normal parsers. Today's
+        single-league view shows the whole matchday (like ESPN's undated scoreboard);
+        other days and the multi-league views show that day's matches."""
+        self.active_requests.add(url)
+        offset = getattr(self, 'ch_day_offset', 0)
+        multi = getattr(self, 'is_custom_mode', False) or getattr(self, 'is_favorite_mode', False)
+        whole_round = not multi and (offset == 0 or getattr(self, 'filter_mode', 2) == 4)
+        target = datetime.date.today() + datetime.timedelta(days=offset)
+        lang = "ar" if PLUGIN_LANGUAGE == "ar" else "en"
+
+        def _run():
+            try:
+                if _isl is None:
+                    raise RuntimeError("isl_league.py is not installed")
+                data = _isl.scoreboard(_isl.slug_from_url(url), league_name, url,
+                                       target_date=target, whole_round=whole_round, lang=lang)
+                body = json.dumps(data).encode('utf-8')
+                reactor.callFromThread(self._on_isl_data, body, league_name, url, offset)
+            except Exception as e:
+                log_dbg("[ISL] {} fetch error: {}".format(league_name, e))
+                reactor.callFromThread(self._on_isl_error, url, offset)
+
+        t = threading.Thread(target=_run)
+        t.daemon = True
+        t.start()
+
+    def _on_isl_data(self, body, league_name, url, req_offset=None):
+        if req_offset is not None and req_offset != getattr(self, 'ch_day_offset', 0):
+            self.active_requests.discard(url)       # the user moved to another day
+            return
+        if getattr(self, 'is_all_matches_mode', False):
+            self.active_requests.discard(url)
+            return
+        if self.is_custom_mode:
+            if self.batch_is_active:
+                self.collect_batch_response_incremental(body, league_name, url)
+            else:
+                self.active_requests.discard(url)
+                self.process_events_data([(body, league_name, url)], append_mode=True)
+        else:
+            self.active_requests.discard(url)
+            self.parse_single_json(body, league_name, url)
+
+    def _on_isl_error(self, url, req_offset=None):
+        if req_offset is not None and req_offset != getattr(self, 'ch_day_offset', 0):
+            self.active_requests.discard(url)
+            return
+        if self.is_custom_mode and self.batch_is_active:
+            self.collect_batch_error(None, url)
+        else:
+            self.active_requests.discard(url)
+            if not self.is_custom_mode:
+                self.status_message = "Iraqi league data temporarily unavailable."
+                self._trigger_callbacks(True)
+
+    def _resolve_isl_bet(self, eid, bet):
+        """Prediction result of an Iraqi league match from the site's live-data
+        (worker thread), settled with the usual in-memory rules."""
+        key = "isl-result:" + str(eid)
+        if key in self.active_requests:
+            return
+        self.active_requests.add(key)
+
+        def _done(ev):
+            self.active_requests.discard(key)
+            if ev is not None and str(eid) in self.ledger.get("pending_bets", {}):
+                self._settle_from_event_map(eid, bet, ev)
+
+        def _run():
+            ev = None
+            try:
+                ev = _isl.result_event(eid)
+            except Exception as e:
+                log_dbg("Referee: Iraqi league result for {} failed: {}".format(eid, e))
+            reactor.callFromThread(_done, ev)
+
+        t = threading.Thread(target=_run)
+        t.daemon = True
+        t.start()
+
     def _on_epl_error(self, sentinel, req_offset=None):
         if req_offset is not None and req_offset != getattr(self, 'ch_day_offset', 0):
             self.active_requests.discard(sentinel)
@@ -13290,6 +14948,9 @@ class SportsMonitor:
             event_id = str(event.get('id', ''))
             league_url = event.get('league_url', '')
             if not event_id or not league_url:
+                return callback(None)
+            # v7.5: Iraqi leagues - the scorers come with the match (site live-data)
+            if league_url.startswith('isl://'):
                 return callback(None)
 
             sport_type = get_sport_type(league_url)
@@ -14946,6 +16607,11 @@ class TeamStandingScreen(Screen):
             self._fetch_epl_standings()
             return
 
+        # v7.5: Iraqi leagues - league table from the official site
+        if (self.league_url or '').startswith("isl://"):
+            self._fetch_isl_standings()
+            return
+
         # Sports with no ESPN standings endpoint — show message immediately
         NO_STANDINGS_SPORTS = ('tennis', 'golf', 'mma', 'boxing')
         for ns in NO_STANDINGS_SPORTS:
@@ -15132,6 +16798,43 @@ class TeamStandingScreen(Screen):
     # ==========================================================================
     # EGYPTIAN PRO LEAGUE (EPL) STANDINGS
     # ==========================================================================
+    # ---- v7.5: Iraqi leagues (official site via isl_league.py) -----------------
+    def _fetch_isl_standings(self):
+        url = self.league_url or ''
+        lang = "ar" if PLUGIN_LANGUAGE == "ar" else "en"
+
+        def _run():
+            try:
+                if _isl is None:
+                    raise RuntimeError("isl_league.py is not installed")
+                rows = _isl.standings(_isl.slug_from_url(url), lang)
+                reactor.callFromThread(self._on_isl_standings, rows)
+            except Exception as e:
+                log_dbg("[ISL Standings] Error: {}".format(e))
+                reactor.callFromThread(self._on_isl_standings, None)
+
+        t = threading.Thread(target=_run)
+        t.daemon = True
+        t.start()
+
+    def _on_isl_standings(self, rows):
+        try:
+            self["loading"].hide()
+            self.standings_rows = [StandingTableEntry("#", "TEAM", "P", "W", "D", "L", "GD", "PTS",
+                                                      self.theme, is_header=True)]
+            for r in rows or []:
+                self.standings_rows.append(StandingTableEntry(
+                    r["pos"], _team_name(r["team"]), r["p"], r["w"], r["d"], r["l"],
+                    r["gd"], r["pts"], self.theme))
+            if not rows:
+                self.standings_rows = [StandingTableEntry(
+                    "-", "Standings temporarily unavailable." if rows is None else "No standings yet.",
+                    "-", "-", "-", "-", "-", "-", self.theme)]
+            self.current_page = 0
+            self.update_display()
+        except Exception as e:
+            log_dbg("[ISL Standings] Render error: {}".format(e))
+
     def _fetch_epl_standings(self):
         """Fetch Egyptian Premier League standings / participating clubs from official portal."""
         def _run():
@@ -16423,6 +18126,17 @@ class GameInfoScreen(Screen):
                     else:
                         self.cdn_url = "https://cdn.espn.com/core/{}/boxscore?xhr=1&gameId={}".format(sport, event_id)
         except: pass
+
+        # v7.5: Iraqi leagues are not on ESPN - the match centre shows the match from
+        # the official site's data already in memory (score, teams, predictions)
+        if str(league_url).startswith("isl://"):
+            self.summary_url = ""
+            self.odds_url = ""
+            self.cdn_url = ""
+            self.live_status_url = ""
+            self._is_isl = True
+            if not self.fallback_event_data and global_sports_monitor:
+                self.fallback_event_data = global_sports_monitor.event_map.get(str(event_id))
 
         # --- SKIN ---
         # For individual sports (racing, golf, combat), use a single event header
@@ -20154,11 +21868,11 @@ class GoalToast(OverlayToastMixin, Screen):
             if self.goal_frames:
                 try:
                     if getattr(self, 'scoring_team', None) == 'home':
-                        self["goal_anim"].instance.move(ePoint(122, -10))
+                        self["goal_anim"].instance.move(ePoint(sx(122), sy(-10)))
                     elif getattr(self, 'scoring_team', None) == 'away':
-                        self["goal_anim"].instance.move(ePoint(752, -10))
+                        self["goal_anim"].instance.move(ePoint(sx(752), sy(-10)))
                     else:
-                        self["goal_anim"].instance.move(ePoint(437, -10))
+                        self["goal_anim"].instance.move(ePoint(sx(437), sy(-10)))
                 except: pass
                 
                 self["goal_anim"].instance.setPixmap(self.goal_frames[0])
@@ -20319,7 +22033,8 @@ class FavoriteTeamsManagerScreen(Screen):
                 <widget name="key_green" position="720,760" size="200,30" font="SimplySportFont;26" foregroundColor="#000000" backgroundColor="#00FF85" transparent="0" zPosition="1" halign="center" valign="center" />
             </screen>
             """)
-        self["header"]    = Label(_t("My Favorite Teams"))
+        self.skin = ss_card_menu_skin("header", "info")   # v7.5: the broadcast menu's look
+        self["header"]    = SSFitLabel(_t("My Favorite Teams"), 32, 22, "SimplySportFont")
         self["list"]      = MenuList([], enableWrapAround=True, content=eListboxPythonMultiContent)
         self["list"].l.setFont(0, gFont("SimplySportFont", sf(28)))   # team name
         self["list"].l.setFont(1, gFont("SimplySportFont", sf(21)))   # league name (smaller)
@@ -20327,6 +22042,7 @@ class FavoriteTeamsManagerScreen(Screen):
         self["key_red"]   = Label(_t("Remove"))
         self["key_green"] = Label(_t("Add Another Team"))
         self["info"]      = Label("")
+        ss_card_menu_init(self, "header", "info", ss_card_menu_help(("OK", "Remove"), ("GREEN", "Add"), ("EXIT", "Close")))
         self["actions"]   = ActionMap(
             ["OkCancelActions", "ColorActions", "DirectionActions"],
             {
@@ -20381,54 +22097,20 @@ class FavoriteTeamsManagerScreen(Screen):
                     needs_logo_refresh = True
 
             # ── build row ────────────────────────────────────────────────────
-            row = [(team_name, False)]
-
-            logo_ok = False
+            # v7.5: a card like the broadcast menu (logo or star, name, league)
+            pix = None
             if logo_path:
-                # Validate before attempting to render
                 if logo_path not in GLOBAL_VALID_LOGO_PATHS:
                     if os.path.exists(logo_path) and os.path.getsize(logo_path) > 0:
                         GLOBAL_VALID_LOGO_PATHS.add(logo_path)
                 if logo_path in GLOBAL_VALID_LOGO_PATHS:
-                    try:
-                        pix = get_scaled_pixmap(logo_path, 40, 40)
-                        if pix:
-                            row.append((eListboxPythonMultiContent.TYPE_PIXMAP_ALPHATEST,
-                                        15, 10, 40, 40, pix))
-                            logo_ok = True
-                    except Exception:
-                        pass
-
-            text_x = 65 if logo_ok else 15
-
-            if not logo_ok:
-                # Gold star placeholder when logo is absent / still downloading
-                row.append((eListboxPythonMultiContent.TYPE_TEXT,
-                             15, 10, 40, 40, 0,
-                             RT_HALIGN_CENTER | RT_VALIGN_CENTER,
-                             u"\u2605", 0xCCAA00, 0xCCAA00, None, None))
-
-            # Line 1 — team name (font 0, 28 px)
-            row.append((eListboxPythonMultiContent.TYPE_TEXT,
-                         text_x, 4, 860 - text_x, 28, 0,
-                         RT_HALIGN_LEFT | RT_VALIGN_CENTER,
-                         team_name, 0xFFFFFF, 0xFFFFFF, None, None))
-
-            # Line 2 — league name, translated (font 1, 21 px)
-            row.append((eListboxPythonMultiContent.TYPE_TEXT,
-                         text_x, 34, 860 - text_x, 22, 1,
-                         RT_HALIGN_LEFT | RT_VALIGN_CENTER,
-                         league_name, 0x9E9E9E, 0x9E9E9E, None, None))
-
-            items.append(row)
+                    pix = ss_card_logo(logo_path)
+            items.append(bc_card_row((team_name, False), team_name, league_name, 0xF2B530,
+                                     picon=pix or u"\u2605", ucl=self._ss_ucl))
 
         if not items:
-            row = [(_t("No teams added yet."), False)]
-            row.append((eListboxPythonMultiContent.TYPE_TEXT,
-                         15, 10, 860, 40, 0,
-                         RT_HALIGN_LEFT | RT_VALIGN_CENTER,
-                         _t("No teams added yet."), 0x9E9E9E, 0x9E9E9E, None, None))
-            items.append(row)
+            items.append(bc_card_row((_t("No teams added yet."), False), _t("No teams added yet."), u"",
+                                     None, ucl=self._ss_ucl, compact=True))
 
         self["list"].setList(items)
 
@@ -20503,13 +22185,15 @@ class FavoriteTeamLeagueSelector(Screen):
                 <widget name="info" position="295,740" size="360,50" font="SimplySportFont;24" foregroundColor="#9E9E9E" backgroundColor="#38003C" transparent="1" halign="center" valign="center" />
             </screen>
             """)
-        self["header"]    = Label(_t("Select a League"))
+        self.skin = ss_card_menu_skin("header", "info")   # v7.5: the broadcast menu's look
+        self["header"]    = SSFitLabel(_t("Select a League"), 32, 22, "SimplySportFont")
         self["list"]      = MenuList([], enableWrapAround=True, content=eListboxPythonMultiContent)
         self["list"].l.setFont(0, gFont("SimplySportFont", sf(28)))
         self["list"].l.setItemHeight(sy(50))
         self["key_red"]   = Label(_t("Cancel"))
         self["key_green"] = Label("")
         self["info"]      = Label(_t("Press OK to Select"))
+        ss_card_menu_init(self, "header", "info", ss_card_menu_help(("OK", "Select"), ("EXIT", "Back")))
         self["actions"]   = ActionMap(
             ["OkCancelActions", "ColorActions", "DirectionActions"],
             {
@@ -20526,13 +22210,18 @@ class FavoriteTeamLeagueSelector(Screen):
     def load_list(self):
         items = []
         self._entries = []
+        logos = ss_league_logo_files()
+        rows = []
         for name, url in SOCCER_DATA_SOURCES:
             slug = get_soccer_league_slug(url)
             if not slug:
                 continue
-            display_name = _league_name(name)
-            items.append(SelectionListEntry(display_name, False, mode="single"))
+            rows.append((_league_name(name), logos.get(name)))
             self._entries.append((name, slug))
+        any_logo = any(r[1] for r in rows)
+        for display_name, logo in rows:
+            items.append(bc_card_row((display_name, False), display_name, u"", None,
+                                     picon=ss_card_logo(logo), ucl=self._ss_ucl, no_picon_col=not any_logo))
         self["list"].setList(items)
 
     def select(self):
@@ -20594,13 +22283,15 @@ class FavoriteTeamPickerScreen(Screen):
                 <widget name="info" position="295,740" size="360,50" font="SimplySportFont;24" foregroundColor="#9E9E9E" backgroundColor="#38003C" transparent="1" halign="center" valign="center" />
             </screen>
             """)
-        self["header"]    = Label(_t("Select a Team") + " \u2014 " + league_name)
+        self.skin = ss_card_menu_skin("header", "info")   # v7.5: the broadcast menu's look
+        self["header"]    = SSFitLabel(_t("Select a Team") + " \u2014 " + _league_name(league_name), 32, 22, "SimplySportFont")
         self["list"]      = MenuList([], enableWrapAround=True, content=eListboxPythonMultiContent)
         self["list"].l.setFont(0, gFont("SimplySportFont", sf(28)))
         self["list"].l.setItemHeight(sy(50))
         self["key_red"]   = Label(_t("Cancel"))
         self["key_green"] = Label("")
         self["info"]      = Label(_t("Loading teams..."))
+        ss_card_menu_init(self, "header", "info", ss_card_menu_help(("OK", "Add"), ("EXIT", "Back")))
         self["actions"]   = ActionMap(
             ["OkCancelActions", "ColorActions", "DirectionActions"],
             {
@@ -20621,15 +22312,17 @@ class FavoriteTeamPickerScreen(Screen):
         self.teams = sorted(teams, key=lambda t: t["name"])
         if not self.teams:
             self["info"].setText(_t("No teams found"))
-            self["list"].setList([SelectionListEntry(_t("No teams found"), False, mode="single")])
+            self["list"].setList([bc_card_row((_t("No teams found"), False), _t("No teams found"), u"",
+                                              None, ucl=self._ss_ucl, compact=True)])
             return
         self["info"].setText(_t("Press OK to Select"))
         items = []
         fav_ids = [f["team_id"] for f in global_sports_monitor.favorite_teams]
         for t in self.teams:
             is_fav = t["id"] in fav_ids
-            label  = (u"\u2713 " if is_fav else "") + t["name"]
-            items.append(SelectionListEntry(label, is_fav, mode="single"))
+            # v7.5: card row; the tick box is ticked for a team already in favourites
+            items.append(bc_card_row((t["name"], is_fav), t["name"], u"", 0xF2B530 if is_fav else None,
+                                     num=(u"\u2713" if is_fav else u" "), ucl=self._ss_ucl, no_picon_col=True))
         self["list"].setList(items)
 
     def add_selected_team(self):
@@ -20816,15 +22509,15 @@ class FavTeamToast(OverlayToastMixin, Screen):
 
         use_anim = getattr(global_sports_monitor, "toast_animation", True)
         self._anim_timer = eTimer()
-        self._target_y   = 30
-        self._current_y  = -220 if use_anim else self._target_y
+        self._target_y   = sy(30)                       # v7.5 WQHD: real pixels
+        self._current_y  = -sy(220) if use_anim else self._target_y
         try:    self._anim_timer.callback.append(self._anim_step)
         except: self._anim_timer.timeout.get().append(self._anim_step)
 
         try:
             from enigma import getDesktop
             dw = getDesktop(0).size().width()
-            self._cx = (dw - 950) // 2
+            self._cx = (dw - sx(950)) // 2   # v7.5 WQHD: centre the scaled width
         except:
             self._cx = 165
 
@@ -20850,7 +22543,7 @@ class FavTeamToast(OverlayToastMixin, Screen):
     def _anim_step(self):
         try:
             if self._current_y < self._target_y:
-                self._current_y += 6
+                self._current_y += sy(6)
                 self.instance.move(ePoint(self._cx, self._current_y))
             else:
                 self._anim_timer.stop()
@@ -21201,6 +22894,9 @@ class LeagueSelector(Screen):
         # Egyptian Premier League uses official portal logo
         if api_url.startswith("epl://") or "epl.1" in api_url:
             return "https://egyptianproleague.com/assets/images/logo.png"
+        # v7.5: Iraqi leagues - official site logos
+        if api_url.startswith("isl://"):
+            return KNOWN_SOCCER_LEAGUES.get(get_soccer_league_slug(api_url) or "")
         KNOWN_LOGOS = {
             '164205': ('rugby', '164205'),
             '242041': ('rugby', '242041'),
@@ -21707,13 +23403,15 @@ class FavoriteLeagueSelector(Screen):
             </screen>
             """)
 
-        self["header"] = Label(_t("Select Favorite Leagues"))
+        self.skin = ss_card_menu_skin("header", "info")   # v7.5: the broadcast menu's look
+        self["header"] = SSFitLabel(_t("Select Favorite Leagues"), 32, 22, "SimplySportFont")
         self["list"] = MenuList([], enableWrapAround=True, content=eListboxPythonMultiContent)
         self["list"].l.setFont(0, gFont("SimplySportFont", sf(28)))
         self["list"].l.setItemHeight(sy(50))
         self["key_red"] = Label(_t("Cancel"))
         self["key_green"] = Label(_t("Save"))
         self["info"] = Label(_t("OK: Toggle  |  8: Key 8  |  GREEN: Apply"))
+        ss_card_menu_init(self, "header", "info", ss_card_menu_help(("OK", "On/Off"), ("8", "Key 8"), ("GREEN", "Save"), ("EXIT", "Close")))
 
         self["actions"] = ActionMap(["OkCancelActions", "ColorActions", "DirectionActions", "NumberActions"], {
             "cancel": self.close,
@@ -21794,41 +23492,16 @@ class FavoriteLeagueSelector(Screen):
         self._refresh_list()
 
     def _refresh_list(self):
+        # v7.5: cards like the broadcast menu: tick box, league logo, name
         list_content = []
+        any_logo = bool(self._logos)
         for i, entry in enumerate(self._fav_entries):
             name   = _league_name(entry.get("name", ""))
             is_sel = self._selections[i]
-            col_sel = 0x00FF85 if is_sel else 0x9E9E9E
-            txt_col = 0xFFFFFF if is_sel else 0xAAAAAA
-
-            check = "[x]" if is_sel else "[ ]"
-            row = [(name, is_sel)]
-            # Checkbox
-            row.append((eListboxPythonMultiContent.TYPE_TEXT, 15, 5, 40, 40, 0,
-                         RT_HALIGN_CENTER|RT_VALIGN_CENTER, check, col_sel, col_sel, None, None))
-
-            # Logo (Bug 5: reuse shared cache)
-            text_x = 70
-            logo_file = self._logos.get(i)
-            if logo_file:
-                try:
-                    pixmap = get_scaled_pixmap(logo_file, 35, 35)
-                    if pixmap:
-                        row.append((eListboxPythonMultiContent.TYPE_PIXMAP_ALPHATEST, 70, 7, 35, 35, pixmap))
-                        text_x = 115
-                except Exception:
-                    pass
-
-            # League name
-            row.append((eListboxPythonMultiContent.TYPE_TEXT, text_x, 5, 750 - text_x, 40, 0,
-                         RT_HALIGN_LEFT|RT_VALIGN_CENTER, name, txt_col, txt_col, None, None))
-
-            # Heart on the right — always filled because every entry IS a favourite
-            row.append((eListboxPythonMultiContent.TYPE_TEXT, 830, 5, 40, 40, 0,
-                         RT_HALIGN_CENTER|RT_VALIGN_CENTER, u"\u2665",
-                         0xCC2222, 0xCC2222, None, None))
-            list_content.append(row)
-
+            list_content.append(bc_card_row((name, is_sel), name, u"", 0x00C853 if is_sel else 0x505A66,
+                                            picon=ss_card_logo(self._logos.get(i)),
+                                            num=(u"\u2713" if is_sel else u" "), ucl=self._ss_ucl,
+                                            no_picon_col=not any_logo))
         self["list"].setList(list_content)
 
     def toggle_item(self):
@@ -21887,8 +23560,9 @@ class RacingMiniBar(Screen):
         Screen.__init__(self, session)
         self.event_data = event_data
 
-        d_size = getDesktop(0).size()
-        width = d_size.width(); height = d_size.height()
+        # v7.5 WQHD: design units like the other bars - scale_skin_xml() scales them.
+        # (The real desktop size was scaled a second time: the bar was off-screen.)
+        width = 1920; height = 1080
 
         if width > 1280:
             bar_h = 65; bar_y = height - bar_h + 11
@@ -21909,7 +23583,7 @@ class RacingMiniBar(Screen):
             <widget name="lbl_status" position="1410,0" size="200,{h}" font="{fs}" foregroundColor="#aaaaaa" transparent="1" halign="right" valign="center" zPosition="2" />
         </screen>""".format(y=bar_y-6, w=width, h=bar_h, rend=width-5, fl=font_lg, fn=font_nm, fs=font_sm))
 
-        self["lbl_league"] = Label("")
+        self["lbl_league"] = SSFitLabel(u"", 25, 16)   # v7.5: one line (shrinks, then ellipsis)
         self["lbl_session"] = Label("") # New session label
         self["lbl_rank"] = Label("")
         self["lbl_driver"] = Label("")
@@ -28351,6 +30025,9 @@ class TeamRostersScreen(Screen):
         if str(self.league_url).startswith("epl://"):
             self._fetch_epl_lineups()
             return
+        if str(self.league_url).startswith("isl://"):
+            self._on_error(None)        # v7.5: no line-up source for the Iraqi leagues
+            return
         try:
             base_url = self.league_url.split('?')[0]
             url_parts = base_url.rstrip('/').split('/')
@@ -29003,7 +30680,7 @@ class SimpleSportsMiniBar2(Screen):
             bar_h = 65; y_sc = 39; bar_y = height - bar_h + 11; font_lg = "Regular;25"; font_nm = "Regular;34"; font_sm = "Regular;22"; font_sc = "Regular;18"; logo_s = 38  # +10% from 35
             x_l_logo=15; y_l_logo=10; x_league=55; w_league=328; x_home_name=393; w_home_name=467; x_h_logo=875
             x_score=920; w_score=140; x_a_logo=1065; x_away_name=1115; w_away_name=490
-            x_status=1615; w_status=90; x_time=1707; w_time=210
+            x_status=1615; w_status=88; x_time=1708; w_time=172   # v7.5: time 40 px from the edge
             x_h_sc = 543; w_h_sc = 317; x_a_sc = 1115; w_a_sc = 340
             x_h_rc = 393; x_h_rctxt = 415; x_a_rc = 1455; x_a_rctxt = 1475
         else:
@@ -29063,10 +30740,12 @@ class SimpleSportsMiniBar2(Screen):
                 c_text_lg = "#dbf000"   # Lime
                 c_text_tm = "#ffffff"   # White
 
-            self.skin = scale_skin_xml("""<screen position="0,{y}" size="{w},{h}" title="Sports Ticker Bottom" backgroundColor="#40000000" flags="wfNoBorder"><eLabel position="0,0" size="{w},{h}" backgroundColor="{bg}" zPosition="0" /><eLabel position="0,0" size="5,{h}" backgroundColor="{sl}" zPosition="1" /><eLabel position="{rend},{h}" size="5,{h}" backgroundColor="{sr}" zPosition="1" /><widget name="l_logo" position="{xll},{yll}" size="{ls},{ls}" alphatest="blend" scale="1" zPosition="2" /><widget name="lbl_league" position="{xl},-5" size="{wl},{h}" font="{fl}" foregroundColor="{tlg}" backgroundColor="{bg}" transparent="1" halign="left" valign="center" zPosition="2" /><widget name="lbl_home" position="{xh},0" size="{wh},38" font="{fn}" foregroundColor="#FFFFFF" backgroundColor="{bg}" transparent="1" halign="right" valign="center" zPosition="2" /><widget name="lbl_home_sc" position="{xhsc},{ysc}" size="{whsc},24" font="{fsc}" foregroundColor="#cccccc" backgroundColor="{bg}" transparent="1" halign="right" valign="top" zPosition="2" /><widget name="h_sc_rc" position="{xhrc},39" size="{rcs},{rcs}" alphatest="blend" scale="1" zPosition="3" /><widget name="h_sc_rctxt" position="{xhtxt},36" size="130,24" font="{fsc}" foregroundColor="#ff3333" backgroundColor="{bg}" transparent="1" halign="left" valign="center" zPosition="3" /><widget name="h_logo" position="{xhl},4" size="{ls},{ls}" alphatest="blend" scale="1" zPosition="2" /><eLabel position="{xs},-5" size="{ws},{h}" backgroundColor="{sbg}" zPosition="1" /><widget name="lbl_score" position="{xs},-5" size="{ws},{h}" font="{fl}" foregroundColor="{sfg}" backgroundColor="{sbg}" transparent="1" halign="center" valign="center" zPosition="3" /><widget name="a_logo" position="{xal},4" size="{ls},{ls}" alphatest="blend" scale="1" zPosition="2" /><widget name="lbl_away" position="{xa},0" size="{wa},38" font="{fn}" foregroundColor="#FFFFFF" backgroundColor="{bg}" transparent="1" halign="left" valign="center" zPosition="2" /><widget name="lbl_away_sc" position="{xasc},{ysc}" size="{wasc},24" font="{fsc}" foregroundColor="#cccccc" backgroundColor="{bg}" transparent="1" halign="left" valign="top" zPosition="2" /><widget name="a_sc_rc" position="{xarc},39" size="{rcs},{rcs}" alphatest="blend" scale="1" zPosition="3" /><widget name="a_sc_rctxt" position="{xatxt},36" size="130,24" font="{fsc}" foregroundColor="#ff3333" backgroundColor="{bg}" transparent="1" halign="left" valign="center" zPosition="3" /><widget name="lbl_status" position="{xst},-5" size="{wst},{h}" font="{fs}" foregroundColor="#FFFFFF" backgroundColor="{bg}" transparent="1" halign="right" valign="center" zPosition="2" /><widget name="lbl_time" position="{xt},-5" size="{wt},{h}" font="{fs}" foregroundColor="{ttm}" backgroundColor="{bg}" transparent="1" halign="right" valign="center" zPosition="2" /></screen>""".format(y=bar_y-6, w=width, h=bar_h, rend=width-5, fl=font_lg, fn=font_nm, fs=font_sm, fsc=font_sc, ls=logo_s, xll=x_l_logo, yll=y_l_logo, xl=x_league, wl=w_league, xh=x_home_name, wh=w_home_name, xhl=x_h_logo, xs=x_score, ws=w_score, xst=x_status, wst=w_status, xal=x_a_logo, xa=x_away_name, wa=w_away_name, xt=x_time, wt=w_time, ysc=y_sc, bg=c_bg_main, sl=c_strip_l, sr=c_strip_r, sbg=c_score_bg, sfg=c_score_fg, tlg=c_text_lg, ttm=c_text_tm, xhsc=x_h_sc, whsc=w_h_sc, xasc=x_a_sc, wasc=w_a_sc, xhrc=x_h_rc, xhtxt=x_h_rctxt, xarc=x_a_rc, xatxt=x_a_rctxt, rcs=18))
+            self.skin = scale_skin_xml("""<screen position="0,{y}" size="{w},{h}" title="Sports Ticker Bottom" backgroundColor="#40000000" flags="wfNoBorder"><eLabel position="0,0" size="{w},{h}" backgroundColor="{bg}" zPosition="0" /><eLabel position="0,0" size="5,{h}" backgroundColor="{sl}" zPosition="1" /><eLabel position="{rend},0" size="5,{h}" backgroundColor="{sr}" zPosition="1" /><widget name="l_logo" position="{xll},{yll}" size="{ls},{ls}" alphatest="blend" scale="1" zPosition="2" /><widget name="lbl_league" position="{xl},-5" size="{wl},{h}" font="{fl}" foregroundColor="{tlg}" backgroundColor="{bg}" transparent="1" halign="left" valign="center" zPosition="2" /><widget name="lbl_home" position="{xh},0" size="{wh},38" font="{fn}" foregroundColor="#FFFFFF" backgroundColor="{bg}" transparent="1" halign="right" valign="center" zPosition="2" /><widget name="lbl_home_sc" position="{xhsc},{ysc}" size="{whsc},24" font="{fsc}" foregroundColor="#cccccc" backgroundColor="{bg}" transparent="1" halign="right" valign="top" zPosition="2" /><widget name="h_sc_rc" position="{xhrc},39" size="{rcs},{rcs}" alphatest="blend" scale="1" zPosition="3" /><widget name="h_sc_rctxt" position="{xhtxt},36" size="130,24" font="{fsc}" foregroundColor="#ff3333" backgroundColor="{bg}" transparent="1" halign="left" valign="center" zPosition="3" /><widget name="h_logo" position="{xhl},4" size="{ls},{ls}" alphatest="blend" scale="1" zPosition="2" /><eLabel position="{xs},-5" size="{ws},{h}" backgroundColor="{sbg}" zPosition="1" /><widget name="lbl_score" position="{xs},-5" size="{ws},{h}" font="{fl}" foregroundColor="{sfg}" backgroundColor="{sbg}" transparent="1" halign="center" valign="center" zPosition="3" /><widget name="a_logo" position="{xal},4" size="{ls},{ls}" alphatest="blend" scale="1" zPosition="2" /><widget name="lbl_away" position="{xa},0" size="{wa},38" font="{fn}" foregroundColor="#FFFFFF" backgroundColor="{bg}" transparent="1" halign="left" valign="center" zPosition="2" /><widget name="lbl_away_sc" position="{xasc},{ysc}" size="{wasc},24" font="{fsc}" foregroundColor="#cccccc" backgroundColor="{bg}" transparent="1" halign="left" valign="top" zPosition="2" /><widget name="a_sc_rc" position="{xarc},39" size="{rcs},{rcs}" alphatest="blend" scale="1" zPosition="3" /><widget name="a_sc_rctxt" position="{xatxt},36" size="130,24" font="{fsc}" foregroundColor="#ff3333" backgroundColor="{bg}" transparent="1" halign="left" valign="center" zPosition="3" /><widget name="lbl_status" position="{xst},-5" size="{wst},{h}" font="{fs}" foregroundColor="#FFFFFF" backgroundColor="{bg}" transparent="1" halign="right" valign="center" zPosition="2" /><widget name="lbl_time" position="{xt},-5" size="{wt},{h}" font="{fs}" foregroundColor="{ttm}" backgroundColor="{bg}" transparent="1" halign="right" valign="center" zPosition="2" /></screen>""".format(y=bar_y-6, w=width, h=bar_h, rend=width-5, fl=font_lg, fn=font_nm, fs=font_sm, fsc=font_sc, ls=logo_s, xll=x_l_logo, yll=y_l_logo, xl=x_league, wl=w_league, xh=x_home_name, wh=w_home_name, xhl=x_h_logo, xs=x_score, ws=w_score, xst=x_status, wst=w_status, xal=x_a_logo, xa=x_away_name, wa=w_away_name, xt=x_time, wt=w_time, ysc=y_sc, bg=c_bg_main, sl=c_strip_l, sr=c_strip_r, sbg=c_score_bg, sfg=c_score_fg, tlg=c_text_lg, ttm=c_text_tm, xhsc=x_h_sc, whsc=w_h_sc, xasc=x_a_sc, wasc=w_a_sc, xhrc=x_h_rc, xhtxt=x_h_rctxt, xarc=x_a_rc, xatxt=x_a_rctxt, rcs=18))
 
-        self["lbl_league"] = Label(""); self["lbl_home"] = Label(""); self["lbl_score"] = Label("")
-        self["lbl_away"] = Label(""); self["lbl_status"] = Label(""); self["lbl_time"] = Label("")
+        self.skin = ss_minibar_alpha(self.skin)   # v7.5: follows the transparency setting
+        # v7.5: competition, status and time stay on one line (shrink, then ellipsis)
+        self["lbl_league"] = SSFitLabel(u"", 25, 16); self["lbl_home"] = Label(""); self["lbl_score"] = Label("")
+        self["lbl_away"] = Label(""); self["lbl_status"] = SSFitLabel(u"", 22, 14); self["lbl_time"] = SSFitLabel(u"", 22, 16)
         self["lbl_home_sc"] = Label(""); self["lbl_away_sc"] = Label("")
         self["h_logo"] = Pixmap(); self["a_logo"] = Pixmap(); self["l_logo"] = Pixmap()
         self["h_sc_rc"] = Pixmap(); self["a_sc_rc"] = Pixmap()
@@ -29235,7 +30914,7 @@ class SimpleSportsMiniBar2(Screen):
             if self.matches and is_loading_status(global_sports_monitor.status_message):
                 return
             msg = global_sports_monitor.status_message or "Loading..."
-            self.matches = [{'league': "SimplySports", 'color': 0xffffff, 'home': msg, 'away': "", 'score': "", 'status': "", 'time': "", 'h_url': "", 'a_url': "", 'l_url': "", 'h_id': "", 'a_id': "", 'l_id': ""}]
+            self.matches = [{'league': "SimplySports", 'color': 0xffffff, 'home': msg, 'away': "", 'is_msg': True, 'score': "", 'status': "", 'time': "", 'h_url': "", 'a_url': "", 'l_url': "", 'h_id': "", 'a_id': "", 'l_id': ""}]
             self.show_next_match()
             return
 
@@ -29322,7 +31001,7 @@ class SimpleSportsMiniBar2(Screen):
             is_stale = (time.time() - global_sports_monitor.last_update) > 300
             msg = "Updating Data..." if is_stale else "No Matches Found"
             sub = "Please Wait" if is_stale else "Check Filters"
-            new_matches.append({'league': "SimplySports", 'color': 0xffffff, 'home': msg, 'away': sub, 'score': "", 'status': "", 'time': "", 'h_url': "", 'a_url': "", 'l_url': "", 'h_id': "", 'a_id': "", 'l_id': ""})
+            new_matches.append({'league': "SimplySports", 'color': 0xffffff, 'home': msg + u"  \u2022  " + sub, 'away': "", 'is_msg': True, 'score': "", 'status': "", 'time': "", 'h_url': "", 'a_url': "", 'l_url': "", 'h_id': "", 'a_id': "", 'l_id': ""})
 
         self.matches = new_matches
         if not self.ticker_timer.isActive():
@@ -29333,6 +31012,7 @@ class SimpleSportsMiniBar2(Screen):
         if not self.matches: return
         self.current_match_idx = (self.current_match_idx + 1) % len(self.matches)
         data = self.matches[self.current_match_idx]
+        ss_bar_message(self, data.get('is_msg'))   # v7.5: status line centred on the bar
 
         # DYNAMIC FONT SIZING (Request: Soccer Score +25%)
         try:
@@ -29348,7 +31028,7 @@ class SimpleSportsMiniBar2(Screen):
             else:
                 f_size = 25 if is_hd else 21
 
-            self["lbl_score"].instance.setFont(gFont("Regular", f_size))
+            self["lbl_score"].instance.setFont(gFont("Regular", sf(f_size)))   # v7.5 WQHD
 
             # --- SUGGESTION 1: Stage-aware label for World Cup matches ---
             stage_label    = data.get('stage_label', '')
@@ -29810,6 +31490,7 @@ class SimpleSportsMiniBar(Screen):
             self["a_logo"].hide()
             self["l_logo"].hide()
 
+        self.skin = ss_minibar_alpha(self.skin)   # v7.5: follows the transparency setting
         self.matches = []
         self.current_match_idx = 0
         self.rc_pixmap = None
@@ -29983,7 +31664,7 @@ class SimpleSportsMiniBar(Screen):
             if self.matches and is_loading_status(global_sports_monitor.status_message):
                 return
             msg = global_sports_monitor.status_message or "Loading..."
-            self.matches = [{'league': "SimplySports", 'color': 0xffffff, 'home': msg, 'away': "", 'score': "", 'status': "", 'h_url': "", 'a_url': "", 'l_url': "", 'h_id': "", 'a_id': "", 'l_id': ""}]
+            self.matches = [{'league': "SimplySports", 'color': 0xffffff, 'home': msg, 'away': "", 'is_msg': True, 'score': "", 'status': "", 'h_url': "", 'a_url': "", 'l_url': "", 'h_id': "", 'a_id': "", 'l_id': ""}]
             self.show_next_match()
             return
 
@@ -30065,7 +31746,7 @@ class SimpleSportsMiniBar(Screen):
             is_stale = (time.time() - global_sports_monitor.last_update) > 300
             msg = "Updating Data..." if is_stale else "No Matches Found"
             sub = "Please Wait" if is_stale else "Check Filters"
-            new_matches.append({'league': "SimplySports", 'color': 0xffffff, 'home': msg, 'away': sub, 'score': "", 'status': "", 'h_url': "", 'a_url': "", 'l_url': "", 'h_id': "", 'a_id': "", 'l_id': ""})
+            new_matches.append({'league': "SimplySports", 'color': 0xffffff, 'home': msg + u"  \u2022  " + sub, 'away': "", 'is_msg': True, 'score': "", 'status': "", 'h_url': "", 'a_url': "", 'l_url': "", 'h_id': "", 'a_id': "", 'l_id': ""})
 
         self.matches = new_matches
         if not self.ticker_timer.isActive():
@@ -30097,6 +31778,7 @@ class SimpleSportsMiniBar(Screen):
         if not self.matches: return
         self.current_match_idx = (self.current_match_idx + 1) % len(self.matches)
         data = self.matches[self.current_match_idx]
+        ss_bar_message(self, data.get('is_msg'))   # v7.5: status line centred on the bar
 
         if getattr(global_sports_monitor, "minibar_1_style", "default") == "worldcup":
             # ── Split score ───────────────────────────────────────────────────
@@ -30110,7 +31792,7 @@ class SimpleSportsMiniBar(Screen):
             is_pre = data.get('state') == 'pre' or ("PM" in time_label or "AM" in time_label or "/" in time_label or ":" in time_label and not data.get('is_live', False))
             font_size = 20 if is_pre else 30
             if self["lbl_time"].instance:
-                try: self["lbl_time"].instance.setFont(gFont("Regular", font_size))
+                try: self["lbl_time"].instance.setFont(gFont("Regular", sf(font_size)))   # v7.5 WQHD
                 except: pass
 
             # ── Team names (prefer abbreviation in EN, translated name in AR, auto-scale font size) ───────
@@ -30140,7 +31822,7 @@ class SimpleSportsMiniBar(Screen):
                 label_widget.setText(name)
                 if label_widget.instance:
                     try:
-                        label_widget.instance.setFont(gFont("Regular", font_size))
+                        label_widget.instance.setFont(gFont("Regular", sf(font_size)))   # v7.5 WQHD
                     except:
                         pass
 
@@ -31636,7 +33318,7 @@ class LiveScoreCZScreen(Screen):
             <widget name="head_home" position="110,125" size="660,30" font="SimplySportFont;20" foregroundColor="{fg_ls}" backgroundColor="{bg_t}" transparent="1" halign="right" zPosition="1" />
             <widget name="head_away" position="1150,125" size="520,30" font="SimplySportFont;20" foregroundColor="{fg_ls}" backgroundColor="{bg_t}" transparent="1" halign="left" zPosition="1" />
             <widget name="head_time" position="1710,125" size="180,30" font="SimplySportFont;20" foregroundColor="{fg_ls}" backgroundColor="{bg_t}" transparent="1" halign="center" zPosition="1" />
-            <widget name="list" position="0,170" size="1920,800" scrollbarMode="showOnDemand" transparent="1" zPosition="1" />
+            <widget name="list" position="0,170" size="1920,780" scrollbarMode="showOnDemand" transparent="1" backgroundColorSelected="{c_sel}" zPosition="1" />
             {bottom}
             <widget name="key_red" position="40,1005" size="340,60" font="SimplySportFont;30" foregroundColor="#CC0000" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" />
             <widget name="key_green" position="400,1005" size="340,60" font="SimplySportFont;30" foregroundColor="#00FF00" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" />
@@ -31644,7 +33326,8 @@ class LiveScoreCZScreen(Screen):
             <widget name="key_blue" position="1120,1005" size="340,60" font="SimplySportFont;30" foregroundColor="#0084FF" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" />
             <widget name="animation_pixmap" position="0,0" size="1920,1080" zPosition="100" transparent="0" scale="1" />
         </screen>
-        """.format(bg=bg_widget, top=top_widget, bar=bar_widget, header=header_widget, bottom=bottom_widget, fg_t=fg_title, bg_t=bg_title, fg_ls=fg_list_s, cx=clock_x, cw=clock_w, ca=clock_a, c_top=c_top))
+        """.format(bg=bg_widget, top=top_widget, bar=bar_widget, header=header_widget, bottom=bottom_widget, fg_t=fg_title, bg_t=bg_title, fg_ls=fg_list_s, cx=clock_x, cw=clock_w, ca=clock_a, c_top=c_top,
+                   c_sel="#" + self.current_alpha + ("1A3A6B" if self.theme_mode == "ucl" else "2E3F9E")))
 
         self["top_bar"] = Label("")
         self["header_bg"] = Label("")
@@ -33554,9 +35237,10 @@ class LiveScoreCZMiniBar3(Screen):
 
         if width > 1280:
             bar_h = 65; bar_y = height - bar_h + 11; font_lg = "Regular;25"; font_nm = "Regular;34"; font_sm = "Regular;22"
-            x_league=55; w_league=328; x_home_name=393; w_home_name=467
+            x_league=40; w_league=343; x_home_name=393; w_home_name=467
             x_score=920; w_score=140; x_away_name=1115; w_away_name=490
-            x_status=1615; w_status=90; x_time=1707; w_time=210
+            # v7.5: the time ends 40 px from the screen edge (it touched the edge)
+            x_status=1615; w_status=88; x_time=1708; w_time=172
         else:
             bar_h = 57; bar_y = height - bar_h + 11; font_lg = "Regular;21"; font_nm = "Regular;28"; font_sm = "Regular;18"
             x_league=40; w_league=213; x_home_name=263; w_home_name=257
@@ -33589,12 +35273,14 @@ class LiveScoreCZMiniBar3(Screen):
             x_time, w_time, bar_h, font_sm, c_accent, c_bg
         ))
 
-        self["lbl_league"] = Label()
+        self.skin = ss_minibar_alpha(self.skin)   # v7.5: follows the transparency setting
+        # v7.5: competition, status and time stay on one line (shrink, then ellipsis)
+        self["lbl_league"] = SSFitLabel(u"", 25, 16)
         self["lbl_home"] = Label()
         self["lbl_score"] = Label()
         self["lbl_away"] = Label()
-        self["lbl_status"] = Label()
-        self["lbl_time"] = Label()
+        self["lbl_status"] = SSFitLabel(u"", 22, 14)
+        self["lbl_time"] = SSFitLabel(u"", 22, 16)
 
         self["actions"] = ActionMap(["OkCancelActions", "ColorActions", "DirectionActions"], {
             "cancel": self.close_minibar,
@@ -34033,7 +35719,7 @@ class SimpleSportsScreen(Screen):
                 <widget name="head_score" position="0,0" size="0,0" font="SimplySportFont;20" foregroundColor="{fg_ls}" backgroundColor="{bg_t}" transparent="1" halign="center" zPosition="0" />
                 <widget name="head_away" position="1150,125" size="520,30" font="SimplySportFont;20" foregroundColor="{fg_ls}" backgroundColor="{bg_t}" transparent="1" halign="left" zPosition="1" />
                 <widget name="head_time" position="1710,125" size="180,30" font="SimplySportFont;20" foregroundColor="{fg_ls}" backgroundColor="{bg_t}" transparent="1" halign="center" zPosition="1" />
-                <widget name="list" position="0,170" size="1920,800" scrollbarMode="showOnDemand" transparent="1" zPosition="1" />
+                <widget name="list" position="0,170" size="1920,800" scrollbarMode="showOnDemand" transparent="1" backgroundColorSelected="#002D3C82" zPosition="1" />
                 {bottom}
                 <widget name="key_ch" position="0,972" size="1920,18" font="SimplySportFont;17" foregroundColor="#888888" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" />
                 <widget name="key_red" position="40,1005" size="340,60" font="SimplySportFont;30" foregroundColor="#CC0000" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" />
@@ -34171,16 +35857,16 @@ class SimpleSportsScreen(Screen):
                 <widget name="head_away" position="0,0" size="0,0" font="SimplySportFont;20" foregroundColor="{fg_ls}" backgroundColor="{bg_t}" transparent="1" halign="left" zPosition="0" />
                 <widget name="head_time" position="0,0" size="0,0" font="SimplySportFont;20" foregroundColor="{fg_ls}" backgroundColor="{bg_t}" transparent="1" halign="center" zPosition="0" />
 
-                <widget name="list" position="0,128" size="1920,828" scrollbarMode="showOnDemand" transparent="1" zPosition="1" />
+                <widget name="list" position="0,128" size="1920,816" scrollbarMode="showOnDemand" transparent="1" zPosition="1" />
                 <widget name="nav_glow" position="22,131" size="1876,130" zPosition="5" alphatest="blend" />
 
                 {bottom}
                 <widget name="key_ch" position="0,940" size="1920,16" font="SimplySportFont;13" foregroundColor="#9AA3AE" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" zPosition="1" />
-                <widget name="key_red" position="132,990" size="240,64" font="SimplySportFont;20" foregroundColor="#FF5C5C" backgroundColor="{c_top}" transparent="1" halign="left" valign="center" zPosition="2" />
-                <widget name="key_green" position="502,990" size="240,64" font="SimplySportFont;20" foregroundColor="#00C853" backgroundColor="{c_top}" transparent="1" halign="left" valign="center" zPosition="2" />
-                <widget name="key_yellow" position="872,990" size="240,64" font="SimplySportFont;20" foregroundColor="#F2B530" backgroundColor="{c_top}" transparent="1" halign="left" valign="center" zPosition="2" />
-                <widget name="key_blue" position="1242,990" size="240,64" font="SimplySportFont;20" foregroundColor="#00AFFF" backgroundColor="{c_top}" transparent="1" halign="left" valign="center" zPosition="2" />
-                <widget name="key_epg" position="1612,990" size="240,64" font="SimplySportFont;20" foregroundColor="#FF9800" backgroundColor="{c_top}" transparent="1" halign="left" valign="center" zPosition="2" />
+                <widget name="key_red" position="45,990" size="350,64" font="SimplySportFont;20" foregroundColor="#FF5C5C" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" zPosition="2" />
+                <widget name="key_green" position="415,990" size="350,64" font="SimplySportFont;20" foregroundColor="#00C853" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" zPosition="2" />
+                <widget name="key_yellow" position="785,990" size="350,64" font="SimplySportFont;20" foregroundColor="#F2B530" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" zPosition="2" />
+                <widget name="key_blue" position="1155,990" size="350,64" font="SimplySportFont;20" foregroundColor="#00AFFF" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" zPosition="2" />
+                <widget name="key_epg" position="1525,990" size="350,64" font="SimplySportFont;20" foregroundColor="#FF9800" backgroundColor="{c_top}" transparent="1" halign="center" valign="center" zPosition="2" />
             </screen>
             """.format(
                 bg=bg_widget, top=top_widget, bottom=bottom_widget,
@@ -34203,7 +35889,7 @@ class SimpleSportsScreen(Screen):
         self["badge_alert_bg"] = Pixmap(); self["badge_ai_bg"] = Pixmap(); self["badge_updated_bg"] = Pixmap()
         self["badge_bell_icon"] = Pixmap(); self["badge_ai_icon"] = Pixmap(); self["badge_refresh_icon"] = Pixmap()
         self["badge_alert"] = Label(""); self["badge_ai"] = Label(""); self["badge_updated"] = Label("")
-        self["live_indicator"] = Label("")
+        self["live_indicator"] = SSFitLabel(u"", 18, 13, "SimplySportFont")   # v7.5: one line, shrinks to fit
         self["screen_info"] = Label("")
         self["main_bg_photo"] = Pixmap(); self["main_bg_texture"] = Pixmap()
         self["main_bg_scrim"] = Label("")
@@ -34224,8 +35910,9 @@ class SimpleSportsScreen(Screen):
         self["list"].l.setFont(2, gFont("SimplySportFont", sf(38)))
         self["list"].l.setFont(3, gFont("SimplySportFont", sf(17)))
         self["list"].l.setItemHeight(sy(136 if self.is_vnext_theme else 90))
-        self["key_red"] = Label(_t("League List")); self["key_green"] = Label(_t("Mini Bar")); self["key_yellow"] = Label(_t("Livescore.cz")); self["key_blue"] = Label(_t("Fans Zone"))
-        self["key_epg"] = Label(_t("Info/EPG: Channels"))
+        # v7.5: nav keys re-centre themselves on their coloured line when the text changes
+        self["key_red"] = SSNavLabel(_t("League List"), self, "red"); self["key_green"] = SSNavLabel(_t("Mini Bar"), self, "green"); self["key_yellow"] = SSNavLabel(_t("Livescore.cz"), self, "yellow"); self["key_blue"] = SSNavLabel(_t("Fans Zone"), self, "blue")
+        self["key_epg"] = SSNavLabel(_t("Info/EPG: Channels"), self, "epg")
         self["key_ch"] = Label(_t("< > / << >> Browse Days"))
         self["list"].onSelectionChanged.append(self.on_selection_changed)
 
@@ -34233,6 +35920,7 @@ class SimpleSportsScreen(Screen):
             # Load the static pixmap assets generated for the vNext theme. Missing
             # files degrade gracefully (flat colour fallback from the eLabel bg).
             self.onLayoutFinish.append(self._load_vnext_pixmaps)
+            self.onLayoutFinish.append(self._ss_nav_layout)   # v7.5: keys centred on their lines
 
         # Clock timer
         self.clock_timer = eTimer()
@@ -34502,6 +36190,7 @@ class SimpleSportsScreen(Screen):
             pass
 
     def _update_selection_glow(self, old_idx, new_idx):
+        self._ss_hl_kick()        # v7.5 Match Highlighter (glare / flash), both themes
         if not getattr(self, 'is_vnext_theme', False):
             return
         try:
@@ -34510,7 +36199,8 @@ class SimpleSportsScreen(Screen):
 
             if new_idx == 0:
                 # Always a known-safe baseline: top of the list, no scroll possible.
-                target_y = self._GLOW_LIST_TOP_Y + self._GLOW_CARD_MARGIN
+                # v7.5 WQHD: real pixels, like the scaled list (list top + card margin)
+                target_y = sy(self._GLOW_LIST_TOP_Y) + sy(self._GLOW_CARD_MARGIN)
                 self._glow_idx = 0
                 self._glow_y = target_y
                 self._show_glow_at(target_y, instant=True)
@@ -34525,7 +36215,7 @@ class SimpleSportsScreen(Screen):
             )
             if safe:
                 start_y = self._glow_y
-                target_y = start_y + self._GLOW_ITEM_H * (new_idx - old_idx)
+                target_y = start_y + sy(self._GLOW_ITEM_H) * (new_idx - old_idx)   # = the list's item height
                 self._glow_idx = new_idx
                 self._glow_y = target_y
                 self._animate_glow(start_y, target_y)
@@ -34549,7 +36239,7 @@ class SimpleSportsScreen(Screen):
             w = self["nav_glow"]
             if not w.instance or getattr(self, "_kit_mode", False):
                 return
-            w.instance.move(ePoint(self._GLOW_X, y))
+            w.instance.move(ePoint(sx(self._GLOW_X), y))   # v7.5 WQHD: y is already in real pixels
             w.show()
         except Exception:
             pass
@@ -34577,6 +36267,119 @@ class SimpleSportsScreen(Screen):
             _step(0)
         except Exception:
             pass
+
+    # --- v7.5 Match Highlighter: glare / flash on the focused card ---------------
+    def _ss_hl_kick(self):
+        """The focus moved: (re)start the effect after a short settle time - a longer
+        one while a key is held, so fast scrolling never waits for it."""
+        try:
+            self._ss_hl_stop()
+            if ss_hl_mode() == "off":
+                return
+            now = time.time()
+            fast = (now - getattr(self, "_ss_hl_moved", 0.0)) < 0.30
+            self._ss_hl_moved = now
+            t = getattr(self, "_ss_hl_wait", None)
+            if t is None:
+                t = self._ss_hl_wait = eTimer()
+                safe_connect(t, self._ss_hl_begin)
+            t.start(260 if fast else 40, True)
+        except Exception:
+            pass
+
+    def _ss_hl_begin(self):
+        try:
+            mode = ss_hl_mode()
+            lst = self["list"]
+            rows = lst.list
+            idx = lst.getSelectedIndex()
+            if mode == "off" or not rows or idx is None or not (0 <= idx < len(rows)):
+                return
+            base = rows[idx]
+            if not isinstance(base, (list, tuple)) or len(base) < 2:
+                return
+            lw = 0
+            try:
+                lw = lst.instance.size().width()
+            except Exception:
+                pass
+            rect = ss_hl_rect(base[0], getattr(self.monitor, "theme_mode", "") == "ucl", lw)
+            frames = ss_hl_frames(mode, rect) if rect else []
+            gles = ss_gles_active()
+            upd = hasattr(lst.l, "updateEntry")
+            if not frames or (gles and not upd):
+                return
+            shown = list(ss_gles_row(list(base)) if gles else base)
+            self._ss_hl = {"rows": rows, "idx": idx, "base": base, "shown": shown, "last": base,
+                           "frames": frames, "i": 0, "gles": gles, "upd": upd}
+            t = getattr(self, "_ss_hl_timer", None)
+            if t is None:
+                t = self._ss_hl_timer = eTimer()
+                safe_connect(t, self._ss_hl_step)
+            self._ss_hl_step()
+        except Exception as e:
+            self._ss_hl = None
+            log_dbg("highlighter: %s" % e)
+
+    def _ss_hl_put(self, st, row):
+        """Draw `row` at the effect's index - unless the list changed meanwhile."""
+        lst = self["list"]
+        rows, i = st["rows"], st["idx"]
+        if lst.list is not rows or i >= len(rows):
+            return False                          # the list was rebuilt
+        if st["gles"]:
+            if rows[i] is not st["base"]:
+                return False                      # the row was replaced
+            lst.l.updateEntry(i, row)             # the content keeps its own (GLES) copy
+        else:
+            if rows[i] is not st["last"]:
+                return False
+            if st["upd"]:
+                lst.l.updateEntry(i, row)         # the content shares this list
+            else:
+                rows[i] = row
+                lst.l.invalidateEntry(i)
+            if rows[i] is not row:
+                rows[i] = row
+            st["last"] = row
+        return True
+
+    def _ss_hl_step(self):
+        st = getattr(self, "_ss_hl", None)
+        if not st:
+            return
+        try:
+            i = st["i"]
+            if i < len(st["frames"]):
+                cell, ms = st["frames"][i]
+                row = st["shown"] + [cell] if cell is not None else st["shown"]
+                if not self._ss_hl_put(st, row):
+                    self._ss_hl = None
+                    return
+                st["i"] = i + 1
+                self._ss_hl_timer.start(ms, True)
+            else:
+                self._ss_hl_put(st, st["shown"] if st["gles"] else st["base"])
+                self._ss_hl = None
+        except Exception:
+            self._ss_hl = None
+
+    def _ss_hl_stop(self):
+        """Stop the effect now and put the row back as it was."""
+        st = getattr(self, "_ss_hl", None)
+        self._ss_hl = None
+        for name in ("_ss_hl_timer", "_ss_hl_wait"):
+            t = getattr(self, name, None)
+            if t is not None:
+                try:
+                    t.stop()
+                except Exception:
+                    pass
+        if st and st.get("i"):
+            try:
+                self._ss_hl_put(st, st["shown"] if st["gles"] else st["base"])
+            except Exception:
+                pass
 
     def _reset_idle_hint(self):
         """Any real user activity postpones the idle nav hint by another window."""
@@ -34617,8 +36420,8 @@ class SimpleSportsScreen(Screen):
                 pill_path = self.vnext_asset('nav', 'nav_pill_focus_340x64.png')
                 active_path = self.vnext_asset('nav', icon_map[key] + '_active.png')
                 bgw = self['navfocus_bg_' + key]; iconw = self['navicon_' + key]
-                if os.path.exists(pill_path) and bgw.instance:
-                    bgw.instance.setPixmapFromFile(pill_path); bgw.show()
+                if ss_pixmap(bgw, pill_path):   # v7.5 WQHD: fills the scaled pill widget
+                    bgw.show()
                 if os.path.exists(active_path) and iconw.instance:
                     iconw.instance.setPixmapFromFile(active_path)
             except Exception:
@@ -34667,8 +36470,7 @@ class SimpleSportsScreen(Screen):
             normal_path = self.vnext_asset('nav', base + '.png')
             bgw = self['navfocus_bg_' + key]
             iconw = self['navicon_' + key]
-            if os.path.exists(pill_path) and bgw.instance:
-                bgw.instance.setPixmapFromFile(pill_path)
+            if ss_pixmap(bgw, pill_path):   # v7.5 WQHD: fills the scaled pill widget
                 bgw.show()
             if os.path.exists(active_path) and iconw.instance:
                 iconw.instance.setPixmapFromFile(active_path)
@@ -34691,6 +36493,22 @@ class SimpleSportsScreen(Screen):
             self._nav_flash_timers = self._nav_flash_timers[-8:]
         except Exception:
             pass
+
+    def _ss_nav_layout(self):
+        """v7.5: centre each bottom-nav key on its coloured line - the label alone,
+        or icon + label together when the key's icon file is installed."""
+        names = {"red": "nav_leagues.png", "green": "nav_minibar.png", "yellow": "nav_arena.png",
+                 "blue": "nav_watchparty.png", "epg": "nav_epg.png"}
+        icons = {}
+        for key, fname in names.items():
+            try:
+                icons[key] = os.path.exists(self.vnext_asset("nav", fname))
+            except Exception:
+                icons[key] = False
+        self._ss_nav_icons = icons
+        self._ss_nav_centred = True
+        for key in names:
+            ss_center_nav_key(self, key)
 
     def _load_vnext_pixmaps(self):
         """Load the static PNG assets for the vNext theme onto their named Pixmap
@@ -34759,12 +36577,10 @@ class SimpleSportsScreen(Screen):
                         self["main_bg_photo"].hide()
                 elif not is_black_theme:
                     bg_path = va("backgrounds", "bg_stadium_blur_1920x1080.png")
-                    if os.path.exists(bg_path) and "main_bg_photo" in self and self["main_bg_photo"].instance:
-                        self["main_bg_photo"].instance.setPixmapFromFile(bg_path)
+                    if "main_bg_photo" in self and ss_pixmap(self["main_bg_photo"], bg_path):   # v7.5 WQHD
                         self["main_bg_photo"].show()
                     tex_path = va("backgrounds", "bg_texture_lines_1920x1080.png")
-                    if os.path.exists(tex_path) and "main_bg_texture" in self and self["main_bg_texture"].instance:
-                        self["main_bg_texture"].instance.setPixmapFromFile(tex_path)
+                    if "main_bg_texture" in self and ss_pixmap(self["main_bg_texture"], tex_path):   # v7.5 WQHD
                         self["main_bg_texture"].show()
                 else:
                     if "main_bg_photo" in self:
@@ -34882,6 +36698,7 @@ class SimpleSportsScreen(Screen):
                 self._stagger_timer.stop()
             except Exception:
                 pass
+        self._ss_hl_stop()
         self.clock_timer.stop()
         self.logo_refresh_timer.stop()
         self.ai_ticker_timer.stop()
@@ -34950,7 +36767,7 @@ class SimpleSportsScreen(Screen):
             except Exception:
                 pass
             try:
-                self["badge_updated"].setText(getattr(self, 'update_age_text', ''))
+                self["badge_updated"].setText(ss_badge_age_text(self))   # v7.5: the spinner is the arrow
                 if getattr(self, 'is_vnext_theme', False):
                     self._advance_refresh_spinner()
             except Exception:
@@ -35308,6 +37125,11 @@ class SimpleSportsScreen(Screen):
 
         # Queue download if not cached
         self.monitor.missing_logo_cache.add(team_id)
+        # v7.5: a competition's light-on-dark logo may not exist: keep the normal one
+        _alt = ss_logo_light_url(url)
+        if _alt:
+            if not hasattr(self, '_ss_dark_alt'): self._ss_dark_alt = {}
+            self._ss_dark_alt[team_id] = _alt
         self.queue_download(url, target_path, team_id)
         return None
 
@@ -35341,9 +37163,9 @@ class SimpleSportsScreen(Screen):
             try:
                 with open(target_path, 'rb') as _f:
                     _magic = _f.read(4)
-                if _magic != b'\x89PNG':
+                if not ss_image_magic_ok(_magic):     # v7.5: PNG, JPEG or GIF
                     os.remove(target_path)
-                    self._process_pending_downloads()
+                    self.download_failed(None, filename)   # normal logo / no retry loop
                     return
             except: pass
             GLOBAL_VALID_LOGO_PATHS.add(target_path)
@@ -35355,6 +37177,18 @@ class SimpleSportsScreen(Screen):
 
     def download_failed(self, error, filename):
         self.active_downloads.discard(filename)
+        # v7.5: no light-on-dark version of this competition logo: fetch the normal one
+        _alt = getattr(self, '_ss_dark_alt', {}).pop(filename, None)
+        if _alt:
+            _target = self.logo_path + str(filename) + ".png"
+            self.active_downloads.add(filename)
+            try:
+                _hdr = {b'User-Agent': b'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+                downloadPage(_alt.encode('utf-8'), _target, headers=_hdr, timeout=10).addCallback(
+                    self.download_finished, filename, _target).addErrback(self.download_failed, filename)
+                return
+            except Exception:
+                self.active_downloads.discard(filename)
         # Track failures to prevent infinite retry loops
         # Use a short-lived cache or persistent set? Persistent for session is safest.
         if not hasattr(self, 'failed_downloads'): self.failed_downloads = set()
@@ -35676,7 +37510,7 @@ class SimpleSportsScreen(Screen):
             if hit is not None:
                 cache[key] = (gen, hit[1])
                 return hit[1]
-        row = UCLListEntry(entry_data) if theme == "ucl" else VNextListEntry(entry_data)
+        row = UCLListEntry(entry_data) if theme == "ucl" else VNextListEntry(entry_data, ss_theme_alpha())
         if key is not None:
             cache[key] = (gen, row)
         return row
@@ -35750,8 +37584,8 @@ class SimpleSportsScreen(Screen):
                 empty_list.append(UCLListEntry(nav_entry))
                 empty_list.append(UCLListEntry(dummy_entry))
             else:
-                empty_list.append(VNextListEntry(nav_entry))
-                empty_list.append(VNextListEntry(dummy_entry))
+                empty_list.append(VNextListEntry(nav_entry, ss_theme_alpha()))
+                empty_list.append(VNextListEntry(dummy_entry, ss_theme_alpha()))
             self["list"].setList(empty_list)
             self.current_match_ids = [nav_id, "__info__"]
             self.update_screen_info()
@@ -35937,8 +37771,9 @@ class SimpleSportsScreen(Screen):
                             predictor_fetches_started += 1
                             self.monitor.fetch_predictor_async(match_id, snap.get('league_url', ''), snap.get('event_id', match_id))
 
-                # Only extract key moments / match news for Today's matches (ch_day_offset == 0) and not in All Matches mode
-                if getattr(self.monitor, 'ch_day_offset', 0) == 0 and not is_all_mode:
+                # v7.5: match facts (venue, TV, news, key moments) on every day - they
+                # were today only; still not in All Matches mode (130+ rows)
+                if not is_all_mode:
                     km_text = extract_key_moments_summary(event)
                 else:
                     km_text = []
@@ -36186,7 +38021,8 @@ class SimpleSportsScreen(Screen):
             if best_delta is not None:
                 def _clean_name(n):
                     n = (n or "").replace(u"\u2605 ", "").strip()
-                    return n if len(n) <= 16 else n[:14] + u"\u2026"
+                    # v7.5: full names; the label shrinks to fit (very long names are shortened)
+                    return n if len(n) <= 26 else n[:24].rstrip() + u"\u2026"
                 self._next_match_label = u"{}: {} {} {} {}".format(
                     _t("Next"), _clean_name(best_home), _t("vs"), _clean_name(best_away), format_countdown(best_delta))
         except Exception:
@@ -36215,8 +38051,8 @@ class SimpleSportsScreen(Screen):
                 empty_list.append(UCLListEntry(nav_entry))
                 empty_list.append(UCLListEntry(dummy_entry))
             else:
-                empty_list.append(VNextListEntry(nav_entry))
-                empty_list.append(VNextListEntry(dummy_entry))
+                empty_list.append(VNextListEntry(nav_entry, ss_theme_alpha()))
+                empty_list.append(VNextListEntry(dummy_entry, ss_theme_alpha()))
             self["list"].setList(empty_list)
             self.current_match_ids = [nav_id, "__info__"]
             # Still stamp the refresh time — the fetch itself succeeded, just no matches
@@ -36301,6 +38137,7 @@ class SimpleSportsScreen(Screen):
             (_t("Top Minibar Style: ") + minibar1_style_lbl, "minibar_1_style"),
             (_t("Bottom Minibar Style (Default Theme only)"), "minibar_color"),
             (_t("Main Screen Transparency (Default Theme only)"), "transparency"),
+            (_t("Match Highlighter: ") + ss_hl_label(), "highlighter"),
             (_t("Show Plugin in Main Menu: ") + in_menu_txt, "toggle_menu"),
             (_t("Set Voter Name: ") + self.monitor.voter_name, "voter_name"),
             (_t("Goal Sound: ") + cur_sound_lbl, "goal_sound"),
@@ -36327,6 +38164,7 @@ class SimpleSportsScreen(Screen):
             elif action == "minibar_1_style": self.open_minibar_1_style_selector()
             elif action == "minibar_color": self.open_minibar_color_selector()
             elif action == "transparency": self.open_transparency_selector()
+            elif action == "highlighter": self.open_highlighter_selector()
             elif action == "toggle_menu":
                 self.monitor.show_in_menu = not self.monitor.show_in_menu
                 self.monitor.save_config()
@@ -36743,11 +38581,15 @@ class SimpleSportsScreen(Screen):
                     break
             options = [
                 (_t("Turn AI Mode OFF"), "toggle_off"),
-                (_t("API Key: ") + masked_key, "api_key"),
+                (_ai_txt("API Keys: ", u"\u0645\u0641\u0627\u062a\u064a\u062d API: ") + self._ai_keys_label(), "api_keys"),
                 (_t("Provider: ") + provider_label, "provider"),
                 (_t("Language: ") + m.ai_language, "language"),
                 (_t("Frequency: Every {} min").format(m.ai_frequency), "frequency"),
                 (_t("WP Commentary: Every {} min").format(m.wp_commentary_interval), "wp_commentary"),
+                (_ai_txt("AI comments on: ", u"\u064a\u0639\u0644\u0651\u0642 \u0627\u0644\u0630\u0643\u0627\u0621 \u0639\u0644\u0649: ") + self._ai_events_label(), "ai_events"),
+                (_ai_txt("Matches: ", u"\u0627\u0644\u0645\u0628\u0627\u0631\u064a\u0627\u062a: ") + self._ai_scope_label(), "ai_scope"),
+                (_ai_txt("Daily limit: ", u"\u0627\u0644\u062d\u062f \u0627\u0644\u064a\u0648\u0645\u064a: ") + self._ai_limit_label(m.ai_daily_limit), "ai_limit"),
+                (_ai_txt("Today: {} AI calls", u"\u0627\u0644\u064a\u0648\u0645: {} \u0637\u0644\u0628").format(AI_QUOTA.calls_today()), "ai_usage"),
                 (_t("Test AI Now"), "test"),
             ]
         self.session.openWithCallback(self.ai_mode_callback, ChoiceBox, title=_t("AI Mode Settings"), list=options)
@@ -36800,8 +38642,179 @@ class SimpleSportsScreen(Screen):
             title_str = u"\u062a\u0643\u0631\u0627\u0631 \u062a\u0639\u0644\u064a\u0642 \u062d\u0641\u0644\u0629 \u0627\u0644\u0645\u0634\u0627\u0647\u062f\u0629" if PLUGIN_LANGUAGE == "ar" else "Watch Party Commentary Interval"
             self.session.openWithCallback(self.ai_wp_commentary_selected, ChoiceBox,
                 title=title_str, list=options)
+        elif action == "api_keys":
+            self.open_ai_keys_menu()
+        elif action == "ai_events":
+            self.open_ai_events_menu()
+        elif action == "ai_scope":
+            m.ai_fav_only = not getattr(m, 'ai_fav_only', False)
+            m.save_config()
+            self.open_ai_mode_menu()
+        elif action == "ai_limit":
+            self.open_ai_limit_menu()
+        elif action == "ai_usage":
+            self.show_ai_usage()
         elif action == "test":
             m.test_ai_now()
+
+    # ---- v7.5 AI quota settings: keys, events, scope, daily limit, usage ---------
+    def _ai_keys(self):
+        m = self.monitor
+        keys = list(getattr(m, 'ai_api_keys', []) or [])
+        if m.ai_api_key and m.ai_api_key not in keys:
+            keys.insert(0, m.ai_api_key)
+        return keys
+
+    def _ai_keys_label(self):
+        keys = self._ai_keys()
+        if not keys:
+            return _ai_txt("(not set)", u"(\u063a\u064a\u0631 \u0645\u062d\u062f\u062f)")
+        return u"{} ({})".format(len(keys), u", ".join(_ai_mask(k) for k in keys))
+
+    def _ai_event_names(self):
+        f = max(1, int(self.monitor.ai_frequency or 30))
+        return [("news", _ai_txt("News updates (every {} min, up to {}/day)".format(f, 1440 // f),
+                                 u"\u062a\u062d\u062f\u064a\u062b\u0627\u062a \u0627\u0644\u0623\u062e\u0628\u0627\u0631 (\u0643\u0644 {} \u062f\u0642\u064a\u0642\u0629\u060c \u062d\u062a\u0649 {} \u064a\u0648\u0645\u064a\u0627\u064b)".format(f, 1440 // f))),
+                ("goal", _ai_txt("Goals", u"\u0627\u0644\u0623\u0647\u062f\u0627\u0641")),
+                ("start", _ai_txt("Kick-off", u"\u0628\u062f\u0627\u064a\u0629 \u0627\u0644\u0645\u0628\u0627\u0631\u0627\u0629")),
+                ("end", _ai_txt("Full-time", u"\u0646\u0647\u0627\u064a\u0629 \u0627\u0644\u0645\u0628\u0627\u0631\u0627\u0629")),
+                ("wp", _ai_txt("Watch Party commentary", u"\u062a\u0639\u0644\u064a\u0642 \u062d\u0641\u0644\u0629 \u0627\u0644\u0645\u0634\u0627\u0647\u062f\u0629"))]
+
+    def _ai_events_label(self):
+        ev = getattr(self.monitor, 'ai_events', None) or AI_EVENT_DEFAULTS
+        short = {"news": _ai_txt("News", u"\u0627\u0644\u0623\u062e\u0628\u0627\u0631"), "goal": _ai_txt("Goals", u"\u0627\u0644\u0623\u0647\u062f\u0627\u0641"),
+                 "start": _ai_txt("Kick-off", u"\u0627\u0644\u0628\u062f\u0627\u064a\u0629"), "end": _ai_txt("Full-time", u"\u0627\u0644\u0646\u0647\u0627\u064a\u0629"),
+                 "wp": _ai_txt("Watch Party", u"\u062d\u0641\u0644\u0629 \u0627\u0644\u0645\u0634\u0627\u0647\u062f\u0629")}
+        on = [short[k] for k in AI_EVENT_KINDS if ev.get(k, True)]
+        if len(on) == len(AI_EVENT_KINDS):
+            return _ai_txt("All", u"\u0627\u0644\u0643\u0644")
+        if not on:
+            return _ai_txt("Nothing", u"\u0644\u0627 \u0634\u064a\u0621")
+        return u", ".join(on)
+
+    def _ai_scope_label(self):
+        m = self.monitor
+        if not getattr(m, 'ai_fav_only', False):
+            return _ai_txt("All", u"\u0627\u0644\u0643\u0644")
+        text = _ai_txt("Favourite teams only", u"\u0627\u0644\u0641\u0631\u0642 \u0627\u0644\u0645\u0641\u0636\u0644\u0629 \u0641\u0642\u0637")
+        if not m.favorite_teams:
+            text += _ai_txt(" (none set yet)", u" (\u0644\u0645 \u062a\u064f\u062d\u062f\u062f \u0628\u0639\u062f)")
+        return text
+
+    def _ai_limit_label(self, n):
+        n = int(n or 0)
+        if not n:
+            return _ai_txt("No limit", u"\u0628\u0644\u0627 \u062d\u062f")
+        return _ai_txt("{} calls/day", u"{} \u0637\u0644\u0628 \u064a\u0648\u0645\u064a\u0627\u064b").format(n)
+
+    def open_ai_keys_menu(self):
+        options = [(_ai_txt("Add API key", u"\u0625\u0636\u0627\u0641\u0629 \u0645\u0641\u062a\u0627\u062d API"), ("add", None))]
+        for k in self._ai_keys():
+            prov = {"groq": "Groq", "gemini": "Gemini"}.get(_ai_key_provider(k), "?")
+            options.append((_ai_txt("Remove {} ({})", u"\u062d\u0630\u0641 {} ({})").format(_ai_mask(k), prov), ("del", k)))
+        title = _ai_txt("API keys - calls rotate over them. Keys from different Groq accounts add up; "
+                        "keys from the same account share one limit.",
+                        u"\u0645\u0641\u0627\u062a\u064a\u062d API - \u062a\u062a\u0646\u0627\u0648\u0628 \u0627\u0644\u0637\u0644\u0628\u0627\u062a \u0639\u0644\u064a\u0647\u0627. \u0645\u0641\u0627\u062a\u064a\u062d \u062d\u0633\u0627\u0628\u0627\u062a Groq \u0627\u0644\u0645\u062e\u062a\u0644\u0641\u0629 \u062a\u064f\u062c\u0645\u0639 \u062d\u062f\u0648\u062f\u0647\u0627\u060c "
+                        u"\u0648\u0645\u0641\u0627\u062a\u064a\u062d \u0627\u0644\u062d\u0633\u0627\u0628 \u0646\u0641\u0633\u0647 \u062a\u062a\u0634\u0627\u0631\u0643 \u062d\u062f\u0627\u064b \u0648\u0627\u062d\u062f\u0627\u064b.")
+        self.session.openWithCallback(self.ai_keys_callback, ChoiceBox, title=title, list=options)
+
+    def ai_keys_callback(self, selection):
+        if not selection:
+            return
+        act, key = selection[1]
+        if act == "add":
+            try:
+                from Screens.VirtualKeyBoard import VirtualKeyBoard
+                self.session.openWithCallback(self.ai_key_added, VirtualKeyBoard,
+                    title=_ai_txt("Enter AI API Key:", u"\u0623\u062f\u062e\u0644 \u0645\u0641\u062a\u0627\u062d API:"), text="")
+            except Exception:
+                self.session.open(MessageBox, _ai_txt("VirtualKeyBoard not available.", u"\u0644\u0648\u062d\u0629 \u0627\u0644\u0645\u0641\u0627\u062a\u064a\u062d \u063a\u064a\u0631 \u0645\u062a\u0648\u0641\u0631\u0629."),
+                                  MessageBox.TYPE_ERROR, timeout=3)
+        elif act == "del":
+            self._ai_pending_delete = key
+            self.session.openWithCallback(self.ai_key_delete_confirmed, MessageBox,
+                _ai_txt("Remove API key {}?", u"\u062d\u0630\u0641 \u0645\u0641\u062a\u0627\u062d API {}\u061f").format(_ai_mask(key)), MessageBox.TYPE_YESNO)
+
+    def ai_key_added(self, text=None):
+        if text is None:
+            return
+        key = text.strip()
+        if not key:
+            return
+        if len(key) < 20:
+            self.session.open(MessageBox, _ai_txt("API key seems too short. Please check.", u"\u0645\u0641\u062a\u0627\u062d API \u0642\u0635\u064a\u0631 \u062c\u062f\u0627\u064b."),
+                              MessageBox.TYPE_WARNING, timeout=3)
+            return
+        keys = self._ai_keys()
+        if key in keys:
+            self.session.open(MessageBox, _ai_txt("This key is already in the list.", u"\u0647\u0630\u0627 \u0627\u0644\u0645\u0641\u062a\u0627\u062d \u0645\u0636\u0627\u0641 \u0645\u0633\u0628\u0642\u0627\u064b."),
+                              MessageBox.TYPE_INFO, timeout=3)
+            return
+        m = self.monitor
+        m._ai_set_keys(keys + [key])
+        m.save_config()
+        m._start_ai_timer()
+        note = u""
+        prov = _ai_key_provider(key)
+        if prov and prov != m.ai_provider:
+            note = _ai_txt("\nThis is a {0} key: it is used when the provider is {0}.",
+                           u"\n\u0647\u0630\u0627 \u0645\u0641\u062a\u0627\u062d {0}: \u064a\u064f\u0633\u062a\u062e\u062f\u0645 \u0639\u0646\u062f \u0627\u062e\u062a\u064a\u0627\u0631 \u0627\u0644\u0645\u0632\u0648\u0651\u062f {0}.").format(prov.capitalize())
+        self.session.open(MessageBox, _ai_txt("API key added ({} keys).", u"\u062a\u0645\u062a \u0625\u0636\u0627\u0641\u0629 \u0627\u0644\u0645\u0641\u062a\u0627\u062d ({} \u0645\u0641\u0627\u062a\u064a\u062d).").format(
+            len(m.ai_api_keys)) + note, MessageBox.TYPE_INFO, timeout=4)
+
+    def ai_key_delete_confirmed(self, answer):
+        key = getattr(self, '_ai_pending_delete', None)
+        self._ai_pending_delete = None
+        if not answer or not key:
+            return
+        m = self.monitor
+        m._ai_set_keys([k for k in self._ai_keys() if k != key])
+        m.save_config()
+        m._start_ai_timer()
+        self.open_ai_keys_menu()
+
+    def open_ai_events_menu(self):
+        ev = getattr(self.monitor, 'ai_events', None) or AI_EVENT_DEFAULTS
+        on, off = _ai_txt("[ON]  ", u"[\u062a\u0634\u063a\u064a\u0644]  "), _ai_txt("[OFF] ", u"[\u0625\u064a\u0642\u0627\u0641]  ")
+        options = [((on if ev.get(k, True) else off) + name, k) for k, name in self._ai_event_names()]
+        options.append((_ai_txt("Done", u"\u062a\u0645"), "done"))
+        title = _ai_txt("What should the AI comment on? (each line is one API call)",
+                        u"\u0639\u0644\u0649 \u0645\u0627\u0630\u0627 \u064a\u0639\u0644\u0651\u0642 \u0627\u0644\u0630\u0643\u0627\u0621 \u0627\u0644\u0627\u0635\u0637\u0646\u0627\u0639\u064a\u061f (\u0643\u0644 \u062a\u0639\u0644\u064a\u0642 = \u0637\u0644\u0628 API \u0648\u0627\u062d\u062f)")
+        self.session.openWithCallback(self.ai_events_callback, ChoiceBox, title=title, list=options)
+
+    def ai_events_callback(self, selection):
+        if not selection or selection[1] == "done":
+            return
+        m = self.monitor
+        ev = dict(getattr(m, 'ai_events', None) or AI_EVENT_DEFAULTS)
+        ev[selection[1]] = not ev.get(selection[1], True)
+        m.ai_events = ev
+        m.save_config()
+        self.open_ai_events_menu()
+
+    def open_ai_limit_menu(self):
+        options = [(self._ai_limit_label(n), n) for n in AI_DAILY_LIMITS]
+        title = _ai_txt("Daily limit for automatic AI lines (Groq Free: 100 per model per account)",
+                        u"\u0627\u0644\u062d\u062f \u0627\u0644\u064a\u0648\u0645\u064a \u0644\u062a\u0639\u0644\u064a\u0642\u0627\u062a \u0627\u0644\u0630\u0643\u0627\u0621 \u0627\u0644\u0627\u0635\u0637\u0646\u0627\u0639\u064a \u0627\u0644\u062a\u0644\u0642\u0627\u0626\u064a\u0629 (Groq \u0627\u0644\u0645\u062c\u0627\u0646\u064a: 100 \u0644\u0643\u0644 \u0646\u0645\u0648\u0630\u062c \u0644\u0643\u0644 \u062d\u0633\u0627\u0628)")
+        self.session.openWithCallback(self.ai_limit_selected, ChoiceBox, title=title, list=options)
+
+    def ai_limit_selected(self, selection):
+        if selection is None:
+            return
+        self.monitor.ai_daily_limit = int(selection[1] or 0)
+        self.monitor.save_config()
+        self.open_ai_mode_menu()
+
+    def show_ai_usage(self):
+        m = self.monitor
+        models = GROQ_MODELS if m.ai_provider == "groq" else GEMINI_MODELS
+        keys = _ai_resolve_keys(self._ai_keys(), m.ai_provider)
+        lines = [_ai_txt("AI calls today (UTC): {}", u"\u0637\u0644\u0628\u0627\u062a \u0627\u0644\u064a\u0648\u0645 (UTC): {}").format(AI_QUOTA.calls_today())]
+        if m.ai_daily_limit:
+            lines.append(_ai_txt("Daily limit: {}", u"\u0627\u0644\u062d\u062f \u0627\u0644\u064a\u0648\u0645\u064a: {}").format(m.ai_daily_limit))
+        lines.append(u"")
+        lines += AI_QUOTA.report(keys, models) or [_ai_txt("No keys for this provider.", u"\u0644\u0627 \u062a\u0648\u062c\u062f \u0645\u0641\u0627\u062a\u064a\u062d \u0644\u0647\u0630\u0627 \u0627\u0644\u0645\u0632\u0648\u0651\u062f.")]
+        self.session.open(MessageBox, u"\n".join(lines), MessageBox.TYPE_INFO)
 
     def ai_key_entered(self, text=None):
         if text is not None:
@@ -36958,6 +38971,21 @@ class SimpleSportsScreen(Screen):
             hex_val = selection[1]
             if self.monitor.transparency != hex_val:
                 self.monitor.transparency = hex_val; self.monitor.save_config(); self.close(True)
+
+    def open_highlighter_selector(self):
+        opts = [(_t("Glare (sweeps left to right)"), "glare"),
+                (_t("Flash (two quick flashes)"), "flash"),
+                (_t("Off (no effect)"), "off")]
+        kwargs = {"title": _t("Select Match Highlighter"), "list": opts}
+        if _choicebox_takes_selection():
+            kwargs["selection"] = [k for (_l, k) in opts].index(ss_hl_mode())
+        self.session.openWithCallback(self.highlighter_selected, ChoiceBox, **kwargs)
+
+    def highlighter_selected(self, selection):
+        if selection and selection[1] in SS_HL_MODES:
+            self.monitor.highlighter_mode = selection[1]
+            self.monitor.save_config()
+            self._ss_hl_kick()          # show it on the focused card right away
 
     def open_theme_selector(self):
         menu_list = [(_t("Default"), "default"), ("World Cup 2026", "ucl")]
@@ -37941,42 +39969,25 @@ class BroadcastingChannelsScreen(Screen):
         # --- SKIN ---
         if self.theme == "ucl":
             self.skin = scale_skin_xml("""
-            <screen position="center,center" size="950,860" title="Match Broadcasts" backgroundColor="#00000000" flags="wfNoBorder">
-                <eLabel position="0,0" size="950,860" backgroundColor="#0d1b2e" zPosition="-1" />
-                <eLabel position="0,0" size="950,4" backgroundColor="#c9a020" zPosition="1" />
-                <eLabel position="0,856" size="950,4" backgroundColor="#c9a020" zPosition="1" />
-                <eLabel position="0,0" size="4,860" backgroundColor="#c9a020" zPosition="1" />
-                <eLabel position="946,0" size="4,860" backgroundColor="#c9a020" zPosition="1" />
-                <widget name="title" position="30,20" size="890,50" font="SimplySportFont;38" foregroundColor="#c9a020" backgroundColor="#0d1b2e" transparent="1" halign="center" />
-                <eLabel position="30,75" size="890,2" backgroundColor="#1a3a6b" />
-                <widget name="list" position="30,90" size="890,620" scrollbarMode="showOnDemand" transparent="1" />
-                <eLabel position="30,720" size="890,2" backgroundColor="#1a3a6b" />
-                <widget name="key_red" position="30,730" size="210,50" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#F44336" transparent="0" zPosition="1" halign="center" valign="center" />
-                <widget name="key_green" position="255,730" size="210,50" font="SimplySportFont;28" foregroundColor="#000000" backgroundColor="#00FF85" transparent="0" zPosition="1" halign="center" valign="center" />
-                <widget name="key_yellow" position="480,730" size="210,50" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#FFA000" transparent="0" zPosition="1" halign="center" valign="center" />
-                <widget name="key_blue" position="705,730" size="210,50" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#0055CC" transparent="0" zPosition="1" halign="center" valign="center" />
-                <widget name="hint" position="30,795" size="890,45" font="SimplySportFont;22" foregroundColor="#c9a020" backgroundColor="#0d1b2e" transparent="1" halign="center" valign="center" />
+            <screen position="center,center" size="1300,980" title="Match Broadcasts" backgroundColor="#00000000" flags="wfNoBorder">
+                <eLabel position="0,0" size="1300,980" backgroundColor="#0d1b2e" zPosition="-1" />
+                <eLabel position="0,0" size="1300,4" backgroundColor="#c9a020" zPosition="1" />
+                <eLabel position="0,976" size="1300,4" backgroundColor="#c9a020" zPosition="1" />
+                <eLabel position="0,0" size="4,980" backgroundColor="#c9a020" zPosition="1" />
+                <eLabel position="1296,0" size="4,980" backgroundColor="#c9a020" zPosition="1" />
+                <widget name="title" position="30,20" size="1240,50" font="SimplySportFont;38" foregroundColor="#c9a020" backgroundColor="#0d1b2e" transparent="1" halign="center" />
+                <eLabel position="30,75" size="1240,2" backgroundColor="#1a3a6b" />
+                <widget name="list" position="30,90" size="1240,720" scrollbarMode="showOnDemand" transparent="1" />
+                <eLabel position="30,822" size="1240,2" backgroundColor="#1a3a6b" />
+                <widget name="key_red" position="30,836" size="290,56" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#F44336" transparent="0" zPosition="1" halign="center" valign="center" />
+                <widget name="key_green" position="347,836" size="290,56" font="SimplySportFont;28" foregroundColor="#000000" backgroundColor="#00FF85" transparent="0" zPosition="1" halign="center" valign="center" />
+                <widget name="key_yellow" position="663,836" size="290,56" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#FFA000" transparent="0" zPosition="1" halign="center" valign="center" />
+                <widget name="key_blue" position="980,836" size="290,56" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#0055CC" transparent="0" zPosition="1" halign="center" valign="center" />
+                <widget name="hint" position="30,904" size="1240,50" font="SimplySportFont;24" foregroundColor="#c9a020" backgroundColor="#0d1b2e" transparent="1" halign="center" valign="center" />
             </screen>
             """)
         else:
-            self.skin = scale_skin_xml("""
-            <screen position="center,center" size="950,860" title="Match Broadcasts" backgroundColor="#38003C" flags="wfNoBorder">
-                <eLabel position="0,0" size="950,860" backgroundColor="#38003C" zPosition="-1" />
-                <eLabel position="0,0" size="950,4" backgroundColor="#00FF85" zPosition="1" />
-                <eLabel position="0,856" size="950,4" backgroundColor="#00FF85" zPosition="1" />
-                <eLabel position="0,0" size="4,860" backgroundColor="#00FF85" zPosition="1" />
-                <eLabel position="946,0" size="4,860" backgroundColor="#00FF85" zPosition="1" />
-                <widget name="title" position="30,20" size="890,50" font="SimplySportFont;38" foregroundColor="#00FF85" backgroundColor="#38003C" transparent="1" halign="center" />
-                <eLabel position="30,75" size="890,2" backgroundColor="#505050" />
-                <widget name="list" position="30,90" size="890,620" scrollbarMode="showOnDemand" transparent="1" />
-                <eLabel position="30,720" size="890,2" backgroundColor="#505050" />
-                <widget name="key_red" position="30,730" size="210,50" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#F44336" transparent="0" zPosition="1" halign="center" valign="center" />
-                <widget name="key_green" position="255,730" size="210,50" font="SimplySportFont;28" foregroundColor="#000000" backgroundColor="#00FF85" transparent="0" zPosition="1" halign="center" valign="center" />
-                <widget name="key_yellow" position="480,730" size="210,50" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#FFA000" transparent="0" zPosition="1" halign="center" valign="center" />
-                <widget name="key_blue" position="705,730" size="210,50" font="SimplySportFont;28" foregroundColor="#FFFFFF" backgroundColor="#0055CC" transparent="0" zPosition="1" halign="center" valign="center" />
-                <widget name="hint" position="30,795" size="890,45" font="SimplySportFont;22" foregroundColor="#9E9E9E" backgroundColor="#38003C" transparent="1" halign="center" valign="center" />
-            </screen>
-            """)
+            self.skin = bc_vnext_skin()   # v7.5: the home screen's vNext look
 
         match_title_str = _t("Broadcasting channels")
         self._match_home = u""
@@ -37996,17 +40007,24 @@ class BroadcastingChannelsScreen(Screen):
                 self._match_home = home
                 self._match_away = away
 
-        self["title"] = Label(match_title_str)
+        self["title"] = SSFitLabel(match_title_str, 38 if self.theme == "ucl" else 30, 22, "SimplySportFont")
         self["hint"] = Label(_t("Select Channel to Zap"))
-        self["key_red"] = Label(_t("Broadcasters"))
-        self["key_green"] = Label(_t("EPG Search"))
-        self["key_yellow"] = Label(_t("Sat Feeds"))
-        self["key_blue"] = Label(_t("Find in Bouquets"))
+        # v7.5 vNext: each key = icon + coloured label + underline, like the home screen
+        # nav; icon and underline follow the label (hidden while it is empty)
+        self["bc_icon"] = Pixmap()
+        self["key_help"] = Label(u"")
+        for _k in ("red", "green", "yellow", "blue"):
+            self["key_%s_icon" % _k] = Pixmap()
+            self["key_%s_line" % _k] = Label(u"")
+        self["key_red"] = SSKeyLabel(_t("Broadcasters"), self, "red")
+        self["key_green"] = SSKeyLabel(_t("EPG Search"), self, "green")
+        self["key_yellow"] = SSKeyLabel(_t("Sat Feeds"), self, "yellow")
+        self["key_blue"] = SSKeyLabel(_t("Find in Bouquets"), self, "blue")
 
         self["list"] = MenuList([], enableWrapAround=True, content=eListboxPythonMultiContent)
-        self["list"].l.setFont(0, gFont("SimplySportFont", sf(28)))
-        self["list"].l.setFont(1, gFont("SimplySportFont", sf(22)))
-        self["list"].l.setItemHeight(sy(60))
+        self["list"].l.setFont(0, gFont("SimplySportFont", sf(30)))
+        self["list"].l.setFont(1, gFont("SimplySportFont", sf(24)))
+        self["list"].l.setItemHeight(sy(BC_ROW_H))   # v7.5: card rows (bc_card_row)
 
         self._online_search_active = False
         self._sports_channels_cache = None  # Cache for iptv-org channels
@@ -38036,10 +40054,50 @@ class BroadcastingChannelsScreen(Screen):
         self._xmltv_last_mb = -1
         self.onClose.append(self._cancel_xmltv)
 
+        # v7.5: list built from the user's own bouquets (channels/ sub-package).
+        # Without channels/ the screen works exactly like v7.4.
+        self._bc_closed = False
+        self.onClose.append(self._bc_on_close)
+        self._bc_active = get_broadcast_info() is not None
+        self._bc_epg = list(self.channels or [])   # rows found by the EPG title search
+        self._bc_lstv = []                         # LiveSoccerTV listings: a reference only
+        self._bc_rows = []                         # rows this feature put in self.channels
+        self._bc_extra_rows = []                   # Sat Feed rows shown in the list
+        self._bc_index = None                      # the user's bouquets, indexed once
+        self._bc_stats = {}
+        if self._bc_active:
+            self["key_blue"].setText(u"")          # 'Find in Bouquets' is automatic now
+            self["bc_numbers"] = ActionMap(["NumberActions"], dict(
+                (str(n), (lambda n=n: self._bc_zap_number(n))) for n in range(1, 10)), -1)
+
+        self.onLayoutFinish.append(self._bc_vnext_layout)   # v7.5
         self.onLayoutFinish.append(self.start_list)
 
+    def _bc_vnext_layout(self):
+        """v7.5 vNext skin: header and key icons, scaled to their widgets (a key
+        whose icon file is missing keeps its coloured label and underline)."""
+        try:
+            self["key_help"].setText(bc_key_help(getattr(self, "_bc_active", False)))
+        except Exception:
+            pass
+        if self.theme == "ucl":
+            return
+        try:
+            root = resolveFilename(SCOPE_PLUGINS, "Extensions/SimplySports/icons/vnext/nav/")
+        except Exception:
+            return
+        if not ss_pixmap(self["bc_icon"], root + "nav_epg.png"):
+            self["bc_icon"].hide()
+        for key, fname in BC_KEY_ICONS:
+            lbl = self["key_" + key]
+            lbl.has_icon = ss_pixmap(self["key_%s_icon" % key], root + fname)
+            lbl.sync()
+
     def start_list(self):
-        self.show_channels()
+        if getattr(self, '_bc_active', False):
+            self._bc_rebuild(keep_selection=False)   # best channel preselected
+        else:
+            self.show_channels()
         try:
             self["list"].selectionEnabled(1)
             self["list"].instance.setSelectionEnable(1)
@@ -38047,6 +40105,83 @@ class BroadcastingChannelsScreen(Screen):
         except:
             pass
         self.auto_start_livesoccertv_search()
+        info = get_broadcast_info()
+        if info:
+            if self._bc_active:
+                self._bc_set_hint(loading=self._livesoccertv_search_running)
+            try:
+                info.start_refresh(agent=getattr(global_sports_monitor, 'agent', None),
+                                   on_change=self._bc_data_changed)
+            except Exception as e:
+                log_dbg("[BC] refresh start failed: {}".format(e))
+
+    def _bc_on_close(self):
+        self._bc_closed = True
+
+    def _bc_rebuild(self, keep_selection=True):
+        """v7.5: (re)build the list from the user's bouquets: EPG matches, channels announced
+        for the match, the league's broadcasters, then channels not in the bouquets."""
+        info = get_broadcast_info()
+        if not info or self._bc_closed:
+            return
+        try:
+            if self._bc_index is None:
+                self._bc_index = info.bouquet_index(get_all_services())
+            slug, lname = _bc_league(self.target_event)
+            rows, stats = info.channel_rows(None, self._bc_epg, self._bc_lstv, index=self._bc_index,
+                                            league_slug=slug, league_name=lname, lang=_bc_lang(),
+                                            **_bc_match_args(self.target_event))
+        except Exception as e:
+            log_dbg("[BC] list build failed: {}".format(e))
+            return
+        # rows other features added to self.channels (Green 'EPG Search') stay, after ours
+        ours = set(id(r) for r in self._bc_rows)
+        others = [r for r in (self.channels or []) if id(r) not in ours and r not in self._bc_epg]
+        sel_idx, sel_sref = None, None
+        if keep_selection:
+            try:
+                sel_idx = self["list"].getSelectedIndex()
+                sel_sref = self["list"].list[sel_idx][0][0]
+            except Exception:
+                pass
+        self._bc_rows = list(rows)
+        self._bc_stats = stats
+        self.channels = list(rows) + others
+        self.show_channels()                     # renders self.channels, row 0 selected
+        if self._bc_extra_rows:
+            self["list"].setList(list(self["list"].list or []) + list(self._bc_extra_rows))
+        if keep_selection and sel_idx is not None:
+            target = sel_idx
+            if sel_sref:
+                for i, entry in enumerate(self["list"].list or []):
+                    if entry and entry[0] and entry[0][0] == sel_sref:
+                        target = i
+                        break
+            if 0 <= target < len(self["list"].list or []):
+                self["list"].moveToIndex(target)
+        self._bc_set_hint(loading=self._livesoccertv_search_running)
+
+    def _bc_set_hint(self, loading=False):
+        info = get_broadcast_info()
+        if info and not self._bc_closed:
+            try:
+                self["hint"].setText(info.hint(self._bc_stats, loading, _bc_lang()))
+            except Exception:
+                pass
+
+    def _bc_zap_number(self, n):
+        """v7.5: number key N zaps straight to row N of the list."""
+        try:
+            if 1 <= n <= len(self["list"].list or []):
+                self["list"].moveToIndex(n - 1)
+                self.zap_to_channel()
+        except Exception as e:
+            log_dbg("[BC] number zap failed: {}".format(e))
+
+    def _bc_data_changed(self):
+        """New frequencies/commentators/rights arrived while the screen is open."""
+        if getattr(self, '_bc_active', False) and not self._bc_closed:
+            self._bc_rebuild()
 
     def auto_start_livesoccertv_search(self):
         home = getattr(self, '_match_home', u'')
@@ -38098,6 +40233,10 @@ class BroadcastingChannelsScreen(Screen):
 
         if networks:
             self._show_broadcasters(list(networks))
+        elif str(self.target_event.get('league_url', '')).startswith('isl://'):
+            # v7.5: Iraqi leagues are not on ESPN
+            from Screens.MessageBox import MessageBox
+            self.session.open(MessageBox, "No online broadcasters found for this match.", MessageBox.TYPE_INFO)
         else:
             ev_id = self.target_event.get('id')
             url = "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/summary?event={}".format(ev_id)
@@ -38137,19 +40276,33 @@ class BroadcastingChannelsScreen(Screen):
 
     def _show_broadcasters(self, networks):
         from Screens.MessageBox import MessageBox
-        msg = "Global Official Broadcasters:\n\n" + "\n".join(["\u2022 " + n for n in sorted(networks)])
+        info = get_broadcast_info()
+        args = _bc_match_args(self.target_event)
+        lines = []
+        for n in sorted(networks):
+            extra = u""
+            if info:
+                try:
+                    extra = info.tp_line(n, comm_label=_bc_comm_label(), **args)
+                except Exception as e:
+                    log_dbg("[BC] tp_line failed for {}: {}".format(n, e))
+            lines.append(u"\u2022 " + n + ((u"\n     " + extra) if extra else u""))
+        msg = "Global Official Broadcasters:\n\n" + "\n".join(lines)
         self.session.open(MessageBox, msg, MessageBox.TYPE_INFO)
 
     def show_channels(self):
+        # v7.5: rows are themed cards; rows 1-9 show the number key that zaps to them
+        nums = bool(getattr(self, '_bc_active', False))
         res = []
         for item in self.channels:
+            num = (len(res) + 1) if nums and len(res) < 9 else None
             if len(item) == 4:
                 (sref, sname, event_name, cat_color) = item
-                res.append(self.build_entry(sref, sname, event_name, cat_color))
+                res.append(self.build_entry(sref, sname, event_name, cat_color, num))
             elif len(item) == 3:
                 (sref, sname, event_name) = item
                 cat_color = 0x00FF00
-                res.append(self.build_entry(sref, sname, event_name, cat_color))
+                res.append(self.build_entry(sref, sname, event_name, cat_color, num))
             elif len(item) >= 6 and item[3] == 0x1B5E20:
                 sref = item[0]
                 ch_name = item[4]
@@ -38162,28 +40315,12 @@ class BroadcastingChannelsScreen(Screen):
         if res:
             self["list"].moveToIndex(0)
 
-    def build_entry(self, sref, sname, event_name, cat_color):
-        c_text = 0xffffff; c_dim = 0xaaaaaa; c_sel = 0x00FF85 if self.theme != "ucl" else 0xc9a020
-
+    def build_entry(self, sref, sname, event_name, cat_color, num=None):
+        """v7.5: one channel as a card in the screen's theme, in scaled coordinates
+        (it was drawn at fixed 1080p positions); num = its number key (1-9)."""
         picon = get_picon(sref, channel_name=sname)
-
-        BT_SCALE = 0x80
-        BT_KEEP_ASPECT_RATIO = 0x40
-
-        res = [(sref, sname, event_name, cat_color)]
-
-        # 1. Color Strip
-        res.append((eListboxPythonMultiContent.TYPE_TEXT, 5, 5, 8, 50, 0, RT_HALIGN_LEFT | RT_VALIGN_CENTER, "", 0x000000, cat_color))
-
-        # 2. Picon - Scaled
-        if picon:
-            scale_flags = RT_HALIGN_CENTER | RT_VALIGN_CENTER | BT_SCALE | BT_KEEP_ASPECT_RATIO
-            res.append((eListboxPythonMultiContent.TYPE_PIXMAP_ALPHATEST, 20, 5, 100, 50, picon, 0, 0, scale_flags))
-
-        # 3. Text
-        res.append((eListboxPythonMultiContent.TYPE_TEXT, 130, 2, 750, 30, 0, RT_HALIGN_LEFT | RT_VALIGN_CENTER, sname, c_text, c_sel))
-        res.append((eListboxPythonMultiContent.TYPE_TEXT, 130, 32, 750, 25, 1, RT_HALIGN_LEFT | RT_VALIGN_CENTER, event_name, c_dim, c_sel))
-        return res
+        return bc_card_row((sref, sname, event_name, cat_color), sname, event_name, cat_color,
+                           picon=picon, num=num, ucl=(self.theme == "ucl"))
 
     def is_match_scheduled(self):
         """Returns True if the target match is scheduled / not yet live."""
@@ -39052,24 +41189,8 @@ class BroadcastingChannelsScreen(Screen):
 
         # raw tuple: first element is the sref used by zap_to_channel
         raw = (sref, line1, line2, c_strip)
-
-        res = [raw]
-        # Left colour strip
-        res.append((eListboxPythonMultiContent.TYPE_TEXT,
-                    5, 5, 8, 50, 0,
-                    RT_HALIGN_LEFT | RT_VALIGN_CENTER,
-                    u"", 0x000000, c_strip))
-        # Line 1 – name + satellite/IPTV label
-        res.append((eListboxPythonMultiContent.TYPE_TEXT,
-                    20, 2, 860, 30, 0,
-                    RT_HALIGN_LEFT | RT_VALIGN_CENTER,
-                    line1, c_text, c_sel))
-        # Line 2 – technical details / stream URL
-        res.append((eListboxPythonMultiContent.TYPE_TEXT,
-                    20, 32, 860, 25, 1,
-                    RT_HALIGN_LEFT | RT_VALIGN_CENTER,
-                    line2, c_dim, c_sel))
-
+        # v7.5: themed card in scaled coordinates (was drawn at fixed 1080p positions)
+        res = bc_card_row(raw, line1, line2, c_strip, ucl=(self.theme == "ucl"), compact=True)
         return (raw, res)
 
     # ==================================================================
@@ -39092,6 +41213,8 @@ class BroadcastingChannelsScreen(Screen):
         """
         Blue button handler — now ONLY for scanning bouquets of the highlighted channel.
         """
+        if getattr(self, '_bc_active', False):
+            return  # v7.5: bouquet matching is automatic
         if self._livesoccertv_search_running:
             return  # debounce: ignore while a background thread is active
 
@@ -39477,6 +41600,13 @@ class BroadcastingChannelsScreen(Screen):
             channel_names = worker_output
             debug_log = [u"Worker returned invalid output format"]
 
+        if getattr(self, '_bc_active', False):
+            # v7.5: LiveSoccerTV is only a reference - its channels are looked up in the
+            # user's bouquets; its per-country list is no longer shown
+            self._bc_lstv = list(channel_names or [])
+            self._bc_rebuild()
+            return
+
         if not channel_names:
             self["hint"].setText(_t("No LSTV results"))
             log_dbg("LiveSoccerTV search: No broadcasting channels found.")
@@ -39503,6 +41633,9 @@ class BroadcastingChannelsScreen(Screen):
         self["key_blue"].setText(_t("Find in Bouquets"))
         self["hint"].setText(_t("LSTV search failed"))
         log_dbg("[LSTV] Worker error: " + str(failure))
+        if getattr(self, '_bc_active', False):
+            self["key_blue"].setText(u"")
+            self._bc_set_hint()
 
     # -------------------------------------------- list-entry builder
     def _build_livesoccertv_list_entry(self, ch_name, country, sref, scanned):
@@ -39535,19 +41668,8 @@ class BroadcastingChannelsScreen(Screen):
             line2 = u"Not in your bouquets \u2014 add channel to zap"
 
         raw = (sref, line1, line2, LSTV_STRIP, ch_name, country, scanned)
-        res = [raw]
-        res.append((eListboxPythonMultiContent.TYPE_TEXT,
-                    5, 5, 8, 50, 0,
-                    RT_HALIGN_LEFT | RT_VALIGN_CENTER,
-                    u"", 0x000000, LSTV_STRIP))
-        res.append((eListboxPythonMultiContent.TYPE_TEXT,
-                    20, 2, 860, 30, 0,
-                    RT_HALIGN_LEFT | RT_VALIGN_CENTER,
-                    line1, c_text, c_sel))
-        res.append((eListboxPythonMultiContent.TYPE_TEXT,
-                    20, 32, 860, 25, 1,
-                    RT_HALIGN_LEFT | RT_VALIGN_CENTER,
-                    line2, c_dim, c_sel))
+        # v7.5: themed card in scaled coordinates
+        res = bc_card_row(raw, line1, line2, LSTV_STRIP, ucl=(self.theme == "ucl"), compact=True)
         return (raw, res)
 
     def _add_feed_entries_to_list(self, new_entries):
@@ -39555,6 +41677,8 @@ class BroadcastingChannelsScreen(Screen):
         current = list(self["list"].list) if self["list"].list else []
         for (_raw, rendered) in new_entries:
             current.append(rendered)
+            if getattr(self, '_bc_active', False):
+                self._bc_extra_rows.append(rendered)   # v7.5: keep Sat Feed rows on rebuild
         self["list"].setList(current)
 
 
@@ -40291,6 +42415,10 @@ def _fantasy_remote_lookup(mon, mid, e, now):
     url = "https://site.api.espn.com/apis/site/v2/sports/soccer/{}/summary?event={}".format(slug, mid)
 
     def work():
+        if str(e.get("league_url", "")).startswith("isl://"):
+            # v7.5: Iraqi leagues - the result from the official site
+            ev = _isl.result_event(mid) if _isl is not None else None
+            return _fantasy_result_from_comp(((ev or {}).get("competitions") or [{}])[0])
         data = _fantasy_http_get(url, timeout=10)
         comp = ((data or {}).get("header") or {}).get("competitions") or [{}]
         return _fantasy_result_from_comp(comp[0])
@@ -40551,7 +42679,7 @@ class FantasyScoreScreen(Screen):
         try:
             path = self._pal.get("kit_canvas_path") if self._pal["is_club"] else None
             if path and os.path.exists(path) and self["fs_canvas"].instance:
-                self["fs_canvas"].instance.setPixmapFromFile(path)
+                ss_pixmap(self["fs_canvas"], path)   # v7.5 WQHD: scaled to the screen
             else:
                 self["fs_canvas"].hide()
         except Exception:
@@ -41505,7 +43633,7 @@ def ProfileSectionHeader(title, theme_mode="default"):
             c_bg = 0x091442; c_accent = 0xc9a020; c_dim = 0x7799cc
         else:
             c_bg = 0x0d0d15; c_accent = 0x00FF85; c_dim = 0x556677
-        h = sy(40)
+        h = sy(74)    # v7.5: = the list's item height (text was above the selection bar's middle)
         entry_data = ("PH", title, theme_mode)
         res = [entry_data]
         res.append((eListboxPythonMultiContent.TYPE_TEXT,
@@ -43610,6 +45738,8 @@ class WatchPartyScreen(Screen):
         mon = global_sports_monitor
         if not mon or not mon.ai_enabled or not mon.ai_api_key:
             return
+        if not mon._ai_allowed("wp"):
+            return
         if self._commentary_in_flight:         # Previous call still running
             return
         self._commentary_in_flight = True
@@ -44529,15 +46659,16 @@ def extract_match_broadcasters(event=None, home_en="", away_en=""):
                 country = mkt_info.get('name') if isinstance(mkt_info, dict) else ''
                 _add(name, country)
 
-    # 2. If ESPN didn't provide broadcasters, scrape LiveSoccerTV
-    if len(broadcasters) < 2 and home_en and away_en:
+    # 2. v7.5: the league's broadcasters from channels/rights.json (LiveSoccerTV is no
+    #    longer scraped here); match_broadcasters_to_bouquets() finds them by name.
+    info = get_broadcast_info()
+    if info and event and isinstance(event, dict):
         try:
-            lstv_res = BroadcastingChannelsScreen._livesoccertv_worker(None, home_en, away_en)
-            lstv_channels = lstv_res[0] if lstv_res else []
-            for ch_name, country in lstv_channels:
-                _add(ch_name, country)
+            slug, lname = _bc_league(event)
+            for fam, comp in info.rights.families(slug, lname):
+                _add(fam, "")
         except Exception as e:
-            log_dbg("[MatchBroadcaster] LiveSoccerTV scrape error: {}".format(e))
+            log_dbg("[MatchBroadcaster] rights lookup error: {}".format(e))
 
     log_dbg("[MatchBroadcaster] Extracted {} official broadcasters: {}".format(
         len(broadcasters), [b['name'] for b in broadcasters[:8]]
@@ -47122,14 +49253,14 @@ def Plugins(**kwargs):
     list = [
         PluginDescriptor(
             name="SimplySports",
-            description="Live Sports Scores, v7.4 by reali22",
+            description="Live Sports Scores, v%s by reali22" % CURRENT_VERSION,
             where=PluginDescriptor.WHERE_PLUGINMENU,
-            icon="picon.png",
+            icon=ss_plugin_icon(),   # v7.5: 2.5:1 like the plugin-browser icon slot
             fnc=main
         ),
         PluginDescriptor(
             name="SimplySports",
-            description="Live Sports Scores, v7.4 by reali22",
+            description="Live Sports Scores, v%s by reali22" % CURRENT_VERSION,
             where=PluginDescriptor.WHERE_EXTENSIONSMENU,
             fnc=main
         ),
@@ -47144,7 +49275,7 @@ def Plugins(**kwargs):
     if global_sports_monitor and global_sports_monitor.show_in_menu:
         list.append(PluginDescriptor(
             name="SimplySports",
-            description="Live Sports Scores, v7.4 by reali22",
+            description="Live Sports Scores, v%s by reali22" % CURRENT_VERSION,
             where=PluginDescriptor.WHERE_MENU,
             fnc=menu
         ))
